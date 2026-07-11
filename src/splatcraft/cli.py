@@ -1,19 +1,26 @@
-"""SplatCraft CLI — Photo → 3DGS → VRChat."""
+"""SplatCraft CLI — photo → 3DGS → VRChat asset."""
+
 from __future__ import annotations
 
 import logging
 import sys
 from pathlib import Path
+from typing import Literal
 
 import typer
 from rich.console import Console
+from rich.logging import RichHandler
 
-from splatcraft.config import PipelineConfig, OutputMode, TrainBackend
-from splatcraft.utils.vrchat import Platform, PerformanceRank
+# On a non-UTF-8 Windows console (cp936/GBK and friends) rich raises UnicodeEncodeError
+# the first time it prints a box-drawing character or a check mark -- which means an
+# error report can die while rendering, hiding the error it was trying to show.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 app = typer.Typer(
     name="splatcraft",
-    help="📸→🫧→🎮 Photo to VRChat 3DGS asset pipeline",
+    help="📸→🫧→🎮 Photo → 3D Gaussian Splatting → VRChat Asset",
     add_completion=False,
 )
 console = Console()
@@ -23,105 +30,127 @@ def _setup_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
-        format="%(asctime)s %(levelname)-5s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        format="%(message)s",
+        datefmt="[%X]",
+        handlers=[RichHandler(console=console, rich_tracebacks=True)],
     )
 
 
 @app.command()
 def build(
-    input_dir: Path = typer.Argument(..., help="Directory with input photos"),
-    output_dir: Path = typer.Option(Path("output"), "-o", "--output", help="Output directory"),
-    mode: OutputMode = typer.Option(OutputMode.BOTH, "-m", "--mode", help="Output mode"),
-    backend: TrainBackend = typer.Option(TrainBackend.NERFSTUDIO, "-b", "--backend"),
-    iterations: int = typer.Option(30000, "-i", "--iterations", help="Training iterations"),
-    platform: Platform = typer.Option(Platform.PC, "-p", "--platform"),
-    rank: PerformanceRank = typer.Option(PerformanceRank.GOOD, "-r", "--rank"),
-    high_poly: bool = typer.Option(False, "--high-poly", help="High poly mesh extraction"),
-    no_physics: bool = typer.Option(False, "--no-physics", help="Skip collider generation"),
+    input_dir: Path = typer.Argument(..., help="Input directory with photos"),
+    output: Path = typer.Option(Path("output"), "-o", "--output", help="Output directory"),
+    mode: Literal["splat", "mesh", "both"] = typer.Option("both", "-m", "--mode"),
+    iterations: int = typer.Option(30000, "-i", "--iterations"),
+    platform: Literal["pc", "quest"] = typer.Option("pc", "-p", "--platform"),
+    rank: Literal["excellent", "good", "medium", "poor"] = typer.Option("good", "-r", "--rank"),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
-):
+) -> None:
     """Build VRChat asset from photos."""
     _setup_logging(verbose)
 
     if not input_dir.exists():
-        console.print(f"[red]Input directory not found: {input_dir}")
+        console.print(f"[red]Input directory not found: {input_dir}[/red]")
         raise typer.Exit(1)
 
-    cfg = PipelineConfig(
+    from splatcraft.config import SplatCraftConfig
+    from splatcraft.pipeline import run_pipeline
+
+    cfg = SplatCraftConfig(
         input_dir=input_dir,
-        output_dir=output_dir,
-        output_mode=mode,
-        backend=backend,
-        max_iterations=iterations,
-        target_platform=platform,
-        target_rank=rank,
-        extract_high_poly=high_poly,
-        generate_colliders=not no_physics,
+        output_dir=output,
+        mode=mode,
+        iterations=iterations,
+        platform=platform,
+        rank=rank,
+        verbose=verbose,
     )
 
-    from splatcraft.pipeline import run_pipeline, PipelineError
     try:
-        pkg = run_pipeline(cfg)
-        console.print(f"\n[bold]Package:[/] {pkg}")
-    except PipelineError as e:
-        console.print(f"\n[red bold]Pipeline failed at [{e.stage}]:[/] {e}")
+        pkg_dir = run_pipeline(cfg)
+        console.print(f"\n[green]✓ Package ready at: {pkg_dir}[/green]")
+    except Exception as e:
+        console.print(f"\n[red]Pipeline failed: {e}[/red]")
+        if verbose:
+            console.print_exception()
         raise typer.Exit(1)
 
 
 @app.command()
-def check():
-    """Check system requirements (GPU, dependencies)."""
-    from splatcraft.utils.gpu import detect_gpu, check_vram
-    import shutil
+def check() -> None:
+    """Check system dependencies."""
+    _setup_logging(False)
 
-    console.print("[bold]SplatCraft System Check[/]\n")
+    from splatcraft.utils.colmap import verify_colmap
+    from splatcraft.utils.gpu import detect_gpu
+    from splatcraft.utils.proc import find_executable
 
-    # GPU
-    gpu = detect_gpu()
-    if gpu:
-        console.print(f"  GPU:     [green]{gpu.name}[/] ({gpu.vram_total_mb}MB)")
-    else:
-        console.print("  GPU:     [red]Not detected[/]")
+    console.print("\n[bold]SplatCraft Dependency Check[/bold]\n")
+    ok = True
 
-    # Dependencies
-    deps = {
-        "ns-process-data": "nerfstudio (pip install nerfstudio)",
-        "ns-train": "nerfstudio (pip install nerfstudio)",
-        "ns-export": "nerfstudio (pip install nerfstudio)",
-        "colmap": "COLMAP (apt install colmap / conda install colmap)",
-        "blender": "Blender (blender.org)",
-        "coacd": "CoACD (pip install coacd)",
-    }
-    console.print("\n  [bold]Dependencies:[/]")
-    for cmd, desc in deps.items():
-        found = shutil.which(cmd)
-        status = "[green]✓[/]" if found else "[yellow]✗[/]"
-        console.print(f"    {status} {cmd:<20} {desc}")
+    def report(name: str, found: bool, detail: str = "", required: bool = True) -> None:
+        nonlocal ok
+        if found:
+            console.print(f"  {name}: [green]OK[/green] {detail}")
+        elif required:
+            ok = False
+            console.print(f"  {name}: [red]MISSING[/red] {detail}")
+        else:
+            console.print(f"  {name}: [yellow]missing (optional)[/yellow] {detail}")
 
-    # Python packages
-    console.print("\n  [bold]Python packages:[/]")
-    for pkg in ["trimesh", "numpy", "torch", "gsplat"]:
+    # Actually launch COLMAP -- a Windows install can sit on PATH and still fail to
+    # start because its DLLs aren't reachable.
+    colmap_ok, colmap_detail = verify_colmap()
+    report("COLMAP", colmap_ok, colmap_detail)
+
+    # The pipeline shells out to these for training and export -- without them
+    # there is no Stage 2 and no .ply.
+    for tool in ("ns-train", "ns-export"):
+        try:
+            report(tool, True, find_executable(tool))
+        except FileNotFoundError:
+            report(tool, False, "pip install nerfstudio")
+
+    # coacd's console script has no .exe extension on Windows, so shutil.which()
+    # can never see it. Import the module instead.
+    for pkg, required in [
+        ("torch", True), ("numpy", True), ("trimesh", True),
+        ("open3d", True), ("plyfile", True), ("coacd", False), ("gradio", False),
+    ]:
         try:
             __import__(pkg)
-            console.print(f"    [green]✓[/] {pkg}")
+            report(f"python: {pkg}", True, required=required)
         except ImportError:
-            console.print(f"    [yellow]✗[/] {pkg}")
+            report(f"python: {pkg}", False, required=required)
+
+    gpu = detect_gpu()
+    if gpu:
+        report("GPU", True, f"{gpu.name}, {gpu.vram_free_mb:,}MB free")
+    else:
+        report("GPU", False, "no NVIDIA GPU detected; training requires CUDA")
+
+    console.print()
+    if not ok:
+        console.print("[red]Some required dependencies are missing.[/red]\n")
+        raise typer.Exit(1)
+    console.print("[green]All required dependencies present.[/green]\n")
 
 
 @app.command()
 def gui(
     port: int = typer.Option(7860, "-p", "--port"),
-    share: bool = typer.Option(False, "--share", help="Create public link"),
-):
-    """Launch Gradio web interface."""
+    share: bool = typer.Option(False, "--share"),
+) -> None:
+    """Launch the Gradio web UI."""
+    _setup_logging(False)
     try:
-        from splatcraft.ui.gradio_app import create_app
-        app = create_app()
-        app.launch(server_port=port, share=share)
+        import gradio  # noqa: F401
     except ImportError:
-        console.print("[red]Gradio not installed. Run: pip install gradio")
+        console.print("[red]Gradio not installed. Run: pip install splatcraft[gui][/red]")
         raise typer.Exit(1)
+
+    from splatcraft.ui.gradio_app import launch
+    launch(port=port, share=share)
 
 
 if __name__ == "__main__":

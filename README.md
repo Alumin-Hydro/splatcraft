@@ -17,10 +17,10 @@
 ## 快速开始
 
 ```bash
-# 安装
-pip install -e ".[gui]"
+# 安装（train = nerfstudio 训练后端，gui = Web UI）
+pip install -e ".[train,gui]"
 
-# 系统检查
+# 系统检查（COLMAP / ns-train / ns-export / GPU）
 splatcraft check
 
 # 构建（从照片到VRChat资产）
@@ -35,20 +35,20 @@ splatcraft gui
 ```
 📸 照片输入 (≥3张)
     ↓
-🔍 COLMAP 预处理 (相机位姿估计)
+🔍 COLMAP 预处理 (相机位姿估计 → transforms.json)
     ↓
-🎯 3DGS 训练 (Nerfstudio/OpenSplat)
+🎯 3DGS 训练 (nerfstudio splatfacto → ns-export → .ply)
     ↓
-┌─────────────────┬──────────────────┐
-│ .ply 泼溅文件    │ SuGaR Mesh提取    │
-│ (VRChat世界)     │ ↓                 │
-│                  │ 减面优化           │
-│                  │ ↓                 │
-│                  │ 凸分解碰撞体       │
-│                  │ (Unity/VRChat)    │
-└─────────────────┴──────────────────┘
+┌─────────────────┬──────────────────────┐
+│ .ply 泼溅文件    │ Poisson 曲面重建       │
+│ (VRChat世界)     │ ↓                     │
+│                  │ 减面到目标面数          │
+│                  │ ↓                     │
+│                  │ CoACD 凸分解碰撞体      │
+│                  │ (Unity/VRChat)        │
+└─────────────────┴──────────────────────┘
     ↓
-📦 VRChat Package (README + 资产 + Unity脚本)
+📦 VRChat Package (资产 + 性能校验 + Unity导入说明)
 ```
 
 ## 硬件要求
@@ -66,23 +66,24 @@ splatcraft build <input_dir> [options]
 Options:
   -o, --output PATH       输出目录 (default: output)
   -m, --mode MODE         splat | mesh | both (default: both)
-  -b, --backend BACKEND   nerfstudio | opensplat | original
+                          splat 模式跳过 Mesh 提取和碰撞体生成
   -i, --iterations N      训练轮次 (default: 30000)
   -p, --platform PLAT     pc | quest (default: pc)
-  -r, --rank RANK         excellent | good | medium | poor
-  --high-poly             高精度Mesh提取
-  --no-physics            跳过碰撞体生成
+  -r, --rank RANK         excellent | good | medium | poor (default: good)
   -v, --verbose           详细日志
 ```
+
+`--platform` / `--rank` 决定打包时的 VRChat 性能校验标准（三角面数上限），
+结果写入 `metadata.json`，超标会在日志中告警。
 
 ## 依赖
 
 | 组件 | 用途 | 安装 |
 |------|------|------|
-| Nerfstudio | 3DGS训练 | `pip install nerfstudio` |
-| SuGaR | Mesh提取 | [github.com/Anttwo/SuGaR](https://github.com/Anttwo/SuGaR) |
-| CoACD | 碰撞体 | `pip install coacd` |
-| Blender | Mesh优化(可选) | [blender.org](https://blender.org) |
+| COLMAP | 相机位姿估计 | [colmap.github.io](https://colmap.github.io) (需在 PATH 中) |
+| nerfstudio | 3DGS训练 + .ply导出 | `pip install -e ".[train]"` |
+| Open3D | Poisson Mesh提取、减面 | 随主依赖安装 |
+| CoACD | 凸分解碰撞体 | 随主依赖安装 |
 | VRChatGaussianSplatting | .ply渲染 | [github.com/MichaelMoroz/VRChatGaussianSplatting](https://github.com/MichaelMoroz/VRChatGaussianSplatting) |
 
 ## 一键安装
@@ -98,9 +99,10 @@ bash scripts/install_deps.sh
 | KIRI Engine | 云服务，收费，不可定制 |
 | Polycam | 同上 |
 | Meshy/Tripo3D | 输出Mesh，不支持3DGS |
-| 手动Nerfstudio+SuGaR | 碎片化，需要手动串6个步骤 |
+| 手动 COLMAP+Nerfstudio | 碎片化，需要手动串 6 个步骤 |
 
-SplatCraft 把所有步骤串成一条命令，自动处理中间格式转换、性能验证、Unity脚本生成。
+SplatCraft 把所有步骤串成一条命令，自动处理中间格式转换、VRChat 性能校验，
+并生成 Unity 导入说明。
 
 ## License
 

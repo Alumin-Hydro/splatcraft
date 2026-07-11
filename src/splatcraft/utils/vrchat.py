@@ -65,19 +65,20 @@ def validate_for_vrchat(
 
     if triangles > limits["triangles"]:
         issues.append(
-            f"Triangles {triangles:,} > {limits['triangles']:,} ({target_rank.value}/{platform.value})"
+            f"Triangles {triangles:,} > {limits['triangles']:,} "
+            f"({target_rank.value}/{platform.value})"
         )
     if materials > limits["materials"]:
         issues.append(
-            f"Materials {materials} > {limits['materials']} ({target_rank.value}/{platform.value})"
+            f"Materials {materials} > {limits['materials']} "
+            f"({target_rank.value}/{platform.value})"
         )
     if bones > limits["bones"]:
         issues.append(
             f"Bones {bones} > {limits['bones']} ({target_rank.value}/{platform.value})"
         )
 
-    # Determine actual rank
-    actual_rank = PerformanceRank.EXCELLENT
+    # Determine the strictest rank this mesh actually fits within.
     for rank in PerformanceRank:
         rank_limits = AVATAR_LIMITS[platform][rank]
         if (triangles <= rank_limits["triangles"]

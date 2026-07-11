@@ -1,79 +1,38 @@
-"""Stage 3: Export .ply splat file for VRChatGaussianSplatting."""
+"""Stage 3: Export — publish the trained .ply as the pipeline's top-level artifact."""
+
 from __future__ import annotations
 
 import logging
 import shutil
-import subprocess
 from pathlib import Path
 
-from splatcraft.config import PipelineConfig
+from splatcraft.config import SplatCraftConfig
+from splatcraft.utils.splat_ply import validate_gaussian_ply
 
 log = logging.getLogger(__name__)
 
 
-def export_splat(cfg: PipelineConfig, model_dir: Path) -> Path:
-    """Export trained 3DGS model as .ply for VRChat.
+def export_ply(cfg: SplatCraftConfig) -> Path:
+    """Copy the trained Gaussians to output_dir/gaussians.ply.
 
-    VRChat uses MichaelMoroz/VRChatGaussianSplatting which reads standard .ply files.
-
-    Args:
-        cfg: Pipeline configuration.
-        model_dir: Path to trained model directory.
-
-    Returns:
-        Path to exported .ply file.
+    nerfstudio's splatfacto already writes the standard 3DGS .ply layout, which is what
+    the VRChat splat renderers read -- so this is a copy, not a conversion. What it adds
+    is the check that the file really is a splat before we ship it.
     """
-    output_dir = cfg.output_dir / "splat"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    cfg.ensure_dirs()
 
-    # Try nerfstudio export first
-    ns_export = shutil.which("ns-export")
-    if ns_export:
-        return _export_nerfstudio(ns_export, model_dir, output_dir)
+    src_ply = cfg.gaussians_dir / "gaussians.ply"
+    if not src_ply.exists():
+        raise FileNotFoundError(
+            f"No trained Gaussians at {src_ply}. Did the training stage complete?"
+        )
 
-    # Look for existing .ply in model directory
-    ply_files = list(model_dir.rglob("*.ply"))
-    if ply_files:
-        # Copy the largest .ply (usually the final checkpoint)
-        best = max(ply_files, key=lambda p: p.stat().st_size)
-        dest = output_dir / "splatcraft_splat.ply"
-        shutil.copy2(best, dest)
-        log.info(f"Exported .ply (direct copy): {dest}")
-        return dest
+    num_gaussians = validate_gaussian_ply(src_ply)
 
-    raise RuntimeError(
-        "No .ply file found and ns-export not available.\n"
-        "Install nerfstudio or manually export .ply from your 3DGS trainer."
-    )
+    dst_ply = cfg.output_dir / "gaussians.ply"
+    if src_ply.resolve() != dst_ply.resolve():
+        shutil.copy2(src_ply, dst_ply)
 
-
-def _export_nerfstudio(ns_export: str, model_dir: Path, output_dir: Path) -> Path:
-    """Export via nerfstudio's ns-export."""
-    # Find the config.yml in model_dir
-    config_files = list(model_dir.rglob("config.yml"))
-    if not config_files:
-        raise FileNotFoundError(f"No config.yml found in {model_dir}")
-
-    ply_path = output_dir / "splatcraft_splat.ply"
-    cmd = [
-        ns_export, "gaussian-splat",
-        "--load-config", str(config_files[0]),
-        "--output-dir", str(output_dir),
-    ]
-    log.info(f"Exporting .ply via ns-export")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if result.returncode != 0:
-        raise RuntimeError(f"ns-export failed:\n{result.stderr}")
-
-    # Find the exported .ply
-    exported = list(output_dir.glob("*.ply"))
-    if not exported:
-        raise FileNotFoundError(f"ns-export ran but no .ply found in {output_dir}")
-
-    # Rename to our standard name
-    final = output_dir / "splatcraft_splat.ply"
-    if exported[0] != final:
-        exported[0].rename(final)
-
-    log.info(f"Exported .ply: {final}")
-    return final
+    size_mb = dst_ply.stat().st_size / (1024 * 1024)
+    log.info("Exported %s (%d Gaussians, %.1f MB)", dst_ply, num_gaussians, size_mb)
+    return dst_ply

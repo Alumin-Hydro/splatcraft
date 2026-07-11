@@ -1,189 +1,126 @@
-"""Stage 6: Generate physics colliders via convex decomposition."""
+"""Stage 5: Physics — convex decomposition collision body via CoACD.
+
+A Poisson mesh is far too dense and concave to hand a physics engine. CoACD approximates
+it with a union of convex hulls, which is what a collider actually wants.
+
+CoACD only takes its fast path on a watertight mesh. Ours never is: trimming the
+low-density shell in Stage 4 leaves an open surface, so CoACD falls back to an internal
+voxel remesh and can grind for many minutes -- and no combination of threshold,
+resolution or max_convex_hull meaningfully changes that (measured). So we cap it from the
+outside and degrade to a convex hull rather than let it stall a build.
+"""
+
 from __future__ import annotations
 
-import json
 import logging
-import subprocess
-import shutil
+import multiprocessing
 from pathlib import Path
 
-from splatcraft.config import PipelineConfig
+from splatcraft.config import SplatCraftConfig
 
 log = logging.getLogger(__name__)
 
 
-def generate_physics(cfg: PipelineConfig, mesh_path: Path) -> Path:
-    """Generate convex hull colliders for VRChat physics.
+def _coacd_worker(mesh_path: str, out_path: str, threshold: float, max_hulls: int) -> None:
+    """Run CoACD and write the combined hulls. Runs in a separate, killable process."""
+    import coacd
+    import numpy as np
+    import trimesh
 
-    Uses CoACD (Approximate Convex Decomposition) to break the mesh
-    into convex hulls that work as Unity MeshColliders.
+    coacd.set_log_level("error")  # otherwise it prints thousands of progress lines
 
-    Args:
-        cfg: Pipeline configuration.
-        mesh_path: Path to optimized .obj mesh.
-
-    Returns:
-        Path to physics directory containing collider meshes + metadata.
-    """
-    output_dir = cfg.output_dir / "physics"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if cfg.collider_method == "coacd":
-        collider_dir = _decompose_coacd(mesh_path, output_dir)
-    elif cfg.collider_method == "vhacd":
-        collider_dir = _decompose_vhacd(mesh_path, output_dir)
-    else:
-        raise ValueError(f"Unknown collider method: {cfg.collider_method}")
-
-    # Generate metadata for Unity import
-    _generate_unity_metadata(collider_dir, output_dir)
-
-    log.info(f"Physics colliders: {output_dir}")
-    return output_dir
-
-
-def _decompose_coacd(mesh_path: Path, output_dir: Path) -> Path:
-    """Convex decomposition via CoACD."""
-    coacd = shutil.which("coacd")
-    collider_dir = output_dir / "colliders"
-    collider_dir.mkdir(exist_ok=True)
-
-    output_mesh = collider_dir / "colliders.obj"
-
-    if coacd:
-        cmd = [
-            coacd,
-            "-i", str(mesh_path),
-            "-o", str(output_mesh),
-            "-t", "0.05",  # threshold (lower = more convex parts)
-            "-n", "20",     # max convex parts
-        ]
-        log.info(f"Running CoACD convex decomposition")
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if result.returncode != 0:
-            raise RuntimeError(f"CoACD failed:\n{result.stderr}")
-    else:
-        # Try Python coacd package
-        try:
-            import coacd
-            log.info("Running CoACD (Python)")
-            # Python API usage
-            result = coacd.run_coacd(
-                str(mesh_path),
-                threshold=0.05,
-                max_convex_hulls=20,
-            )
-            if result:
-                import trimesh
-                mesh = trimesh.load(str(mesh_path), force="mesh")
-                parts = coacd.run_coacd(mesh, threshold=0.05, max_convex_hulls=20)
-                # Export each part
-                for i, part in enumerate(parts):
-                    part.export(str(collider_dir / f"collider_{i:03d}.obj"))
-        except ImportError:
-            raise RuntimeError(
-                "CoACD not found. Install:\n"
-                "  pip install coacd\n"
-                "  OR download from github.com/SarahWeiii/coacd"
-            )
-
-    log.info(f"Collider meshes: {collider_dir}")
-    return collider_dir
-
-
-def _decompose_vhacd(mesh_path: Path, output_dir: Path) -> Path:
-    """Convex decomposition via V-HACD."""
-    vhacd = shutil.which("vhacd") or shutil.which("TestVHACD")
-    collider_dir = output_dir / "colliders"
-    collider_dir.mkdir(exist_ok=True)
-
-    if not vhacd:
-        raise RuntimeError(
-            "V-HACD not found. Install from: github.com/kmammou/v-hacd"
-        )
-
-    output_mesh = collider_dir / "colliders.obj"
-    cmd = [vhacd, str(mesh_path), "-o", str(output_mesh)]
-    log.info("Running V-HACD convex decomposition")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if result.returncode != 0:
-        raise RuntimeError(f"V-HACD failed:\n{result.stderr}")
-
-    return collider_dir
-
-
-def _generate_unity_metadata(collider_dir: Path, output_dir: Path) -> None:
-    """Generate Unity import script and metadata."""
-    collider_files = sorted(collider_dir.glob("*.obj"))
-
-    metadata = {
-        "collider_count": len(collider_files),
-        "collider_files": [f.name for f in collider_files],
-        "unity_import_script": "setup_physics.cs",
-    }
-
-    # Write metadata
-    with open(output_dir / "physics_metadata.json", "w") as f:
-        json.dump(metadata, f, indent=2)
-
-    # Generate Unity C# setup script
-    unity_script = _generate_unity_csharp(collider_files)
-    with open(output_dir / "setup_physics.cs", "w") as f:
-        f.write(unity_script)
-
-    log.info(f"Generated Unity metadata + setup script")
-
-
-def _generate_unity_csharp(collider_files: list[Path]) -> str:
-    """Generate C# script for Unity that adds MeshColliders."""
-    file_list = "\n".join(
-        f'            colliderMeshes.Add(Resources.Load<Mesh>("colliders/{f.stem}"));'
-        for f in collider_files
+    mesh = trimesh.load(mesh_path, force="mesh")
+    parts = coacd.run_coacd(
+        coacd.Mesh(
+            np.asarray(mesh.vertices, dtype=np.float64),
+            np.asarray(mesh.faces, dtype=np.int32),
+        ),
+        threshold=threshold,
+        max_convex_hull=max_hulls,
     )
-    return f"""using UnityEngine;
-using System.Collections.Generic;
+    if not parts:
+        raise RuntimeError("CoACD returned no hulls")
 
-/// <summary>
-/// SplatCraft auto-generated physics setup.
-/// Attach this to your VRChat prop/asset root.
-/// </summary>
-public class SplatCraftPhysics : MonoBehaviour
-{{
-    [Header("Collider Settings")]
-    public PhysicMaterial physicsMaterial;
-    public bool isTrigger = false;
+    # CoACD hands back raw (vertices, faces) arrays, not meshes.
+    hulls = [trimesh.Trimesh(vertices=v, faces=f) for v, f in parts]
+    trimesh.util.concatenate(hulls).export(out_path)
 
-    [Header("Collider Meshes")]
-    public List<Mesh> colliderMeshes = new List<Mesh>();
 
-    void Start()
-    {{
-        SetupColliders();
-    }}
+def generate_physics(cfg: SplatCraftConfig) -> Path | None:
+    """Generate a collision mesh from mesh.obj. Returns collision.obj, or None if skipped.
 
-    void SetupColliders()
-    {{
-        // Auto-loaded collider meshes
-{file_list}
+    Physics is a nice-to-have: a failure here should cost you the collider, not the run.
+    """
+    cfg.ensure_dirs()
 
-        foreach (var mesh in colliderMeshes)
-        {{
-            if (mesh == null) continue;
-            var go = new GameObject($"collider_{{mesh.name}}");
-            go.transform.SetParent(transform);
-            go.transform.localPosition = Vector3.zero;
-            go.transform.localRotation = Quaternion.identity;
+    mesh_path = cfg.mesh_dir / "mesh.obj"
+    if not mesh_path.exists():
+        log.warning("No mesh found at %s, skipping physics", mesh_path)
+        return None
 
-            var mc = go.AddComponent<MeshCollider>();
-            mc.sharedMesh = mesh;
-            mc.convex = true;
-            mc.isTrigger = isTrigger;
+    collision_path = cfg.mesh_dir / "collision.obj"
+    if collision_path.exists():
+        collision_path.unlink()
 
-            if (physicsMaterial != null)
-                mc.material = physicsMaterial;
-        }}
+    if _try_coacd(mesh_path, collision_path, cfg):
+        return collision_path
 
-        Debug.Log($"[SplatCraft] Added {{colliderMeshes.Count}} convex colliders");
-    }}
-}}
-"""
+    return _convex_hull_fallback(mesh_path, collision_path)
+
+
+def _try_coacd(mesh_path: Path, collision_path: Path, cfg: SplatCraftConfig) -> bool:
+    """Run CoACD under a hard timeout. Returns True if it produced a collider."""
+    log.info(
+        "Decomposing into convex hulls (max %d, timeout %ds)",
+        cfg.max_convex_hulls, cfg.coacd_timeout_s,
+    )
+
+    # spawn (not fork) so this behaves identically on Windows and POSIX.
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(
+        target=_coacd_worker,
+        args=(str(mesh_path), str(collision_path),
+              cfg.coacd_threshold, cfg.max_convex_hulls),
+        daemon=True,
+    )
+    proc.start()
+    proc.join(cfg.coacd_timeout_s)
+
+    if proc.is_alive():
+        proc.terminate()
+        proc.join()
+        log.warning(
+            "CoACD exceeded its %ds budget; falling back to a convex hull. "
+            "Raise coacd_timeout_s if you want to wait it out.",
+            cfg.coacd_timeout_s,
+        )
+        return False
+
+    if proc.exitcode != 0 or not collision_path.exists():
+        log.warning("CoACD failed (exit %s); falling back to a convex hull", proc.exitcode)
+        return False
+
+    _log_result("CoACD collider", collision_path)
+    return True
+
+
+def _convex_hull_fallback(mesh_path: Path, collision_path: Path) -> Path | None:
+    """A single convex hull. Crude for concave props, but instant and always valid."""
+    import trimesh
+
+    try:
+        mesh = trimesh.load(str(mesh_path), force="mesh")
+        mesh.convex_hull.export(str(collision_path))
+    except Exception as e:
+        log.warning("Convex hull fallback failed (%s); shipping without a collider", e)
+        return None
+
+    _log_result("Convex hull collider", collision_path)
+    return collision_path
+
+
+def _log_result(what: str, path: Path) -> None:
+    import trimesh
+
+    mesh = trimesh.load(str(path), force="mesh")
+    log.info("%s saved to %s (%d triangles)", what, path, len(mesh.faces))

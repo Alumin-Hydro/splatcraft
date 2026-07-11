@@ -13,12 +13,23 @@ if ! command -v nvidia-smi &> /dev/null; then
 fi
 echo "✅ NVIDIA GPU detected: $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"
 
-# Install Python package
+# COLMAP is a system package, not a pip one -- we can only check for it.
+echo ""
+echo "=== Checking COLMAP ==="
+if command -v colmap &> /dev/null; then
+    echo "✅ COLMAP found: $(command -v colmap)"
+else
+    echo "⚠ COLMAP not on PATH. Install it from https://colmap.github.io"
+    echo "  On Windows, put <colmap>/bin on PATH -- SplatCraft adds the sibling"
+    echo "  <colmap>/lib itself, which is where the DLLs live."
+fi
+
+# Install SplatCraft + its Python deps (numpy, plyfile, trimesh, open3d, coacd)
 echo ""
 echo "=== Installing SplatCraft ==="
 pip install -e ".[gui]"
 
-# Install PyTorch (if not already installed)
+# PyTorch, needed by nerfstudio
 echo ""
 echo "=== Checking PyTorch ==="
 python -c "import torch; print(f'PyTorch {torch.__version__}, CUDA {torch.cuda.is_available()}')" 2>/dev/null || {
@@ -26,48 +37,16 @@ python -c "import torch; print(f'PyTorch {torch.__version__}, CUDA {torch.cuda.i
     pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 }
 
-# Install gsplat (optional, for faster training)
-echo ""
-echo "=== Installing gsplat ==="
-pip install gsplat 2>/dev/null || echo "⚠ gsplat install failed (optional, nerfstudio will use its own rasterizer)"
-
-# Install nerfstudio
+# nerfstudio provides ns-train / ns-export, which Stage 2 shells out to
 echo ""
 echo "=== Installing nerfstudio ==="
-pip install nerfstudio 2>/dev/null || {
+pip install -e ".[train]" 2>/dev/null || {
     echo "⚠ pip install failed, trying from source..."
     pip install git+https://github.com/nerfstudio-project/nerfstudio.git
 }
 
-# Install SuGaR (mesh extraction)
-echo ""
-echo "=== Installing SuGaR ==="
-if [ ! -d "deps/SuGaR" ]; then
-    mkdir -p deps
-    git clone https://github.com/Anttwo/SuGaR deps/SuGaR
-fi
-pip install -e deps/SuGaR 2>/dev/null || echo "⚠ SuGaR install failed (manual mesh extraction needed)"
-
-# Install CoACD (physics colliders)
-echo ""
-echo "=== Installing CoACD ==="
-pip install coacd 2>/dev/null || {
-    echo "⚠ pip install failed, trying from source..."
-    if [ ! -d "deps/CoACD" ]; then
-        git clone https://github.com/SarahWeiii/CoACD deps/CoACD
-    fi
-    cd deps/CoACD && pip install . && cd ../..
-}
-
-# Verify
 echo ""
 echo "=== Verification ==="
-python -c "
-from splatcraft.utils.gpu import detect_gpu
-gpu = detect_gpu()
-print(f'GPU: {gpu.name} ({gpu.vram_total_mb}MB)' if gpu else 'GPU: Not found')
-"
-
 splatcraft check
 
 echo ""

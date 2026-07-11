@@ -1,119 +1,99 @@
-"""Stage 2: Train 3D Gaussian Splatting model."""
+"""Stage 2: Train — wrap nerfstudio's ns-train splatfacto, then export the .ply.
+
+ns-train on its own produces a checkpoint and a config.yml, never a .ply. Getting the
+Gaussians out is a second command, `ns-export gaussian-splat`, which loads the config
+and writes splat.ply.
+"""
+
 from __future__ import annotations
 
 import logging
-import shutil
-import subprocess
 from pathlib import Path
 
-from splatcraft.config import PipelineConfig, TrainBackend
+from splatcraft.config import SplatCraftConfig
+from splatcraft.utils.proc import find_executable, run_streaming
 
 log = logging.getLogger(__name__)
 
-
-def train(cfg: PipelineConfig, data_dir: Path) -> Path:
-    """Train 3DGS model from preprocessed data.
-
-    Args:
-        cfg: Pipeline configuration.
-        data_dir: Path to COLMAP-processed data directory.
-
-    Returns:
-        Path to trained model output directory.
-    """
-    output_dir = cfg.intermediate_dir("trained")
-
-    match cfg.backend:
-        case TrainBackend.NERFSTUDIO:
-            return _train_nerfstudio(cfg, data_dir, output_dir)
-        case TrainBackend.OPENSPLAT:
-            return _train_opensplat(cfg, data_dir, output_dir)
-        case TrainBackend.ORIGINAL:
-            return _train_original(cfg, data_dir, output_dir)
-        case _:
-            raise ValueError(f"Unknown backend: {cfg.backend}")
+NERFSTUDIO_HINT = "Install nerfstudio: pip install nerfstudio"
 
 
-def _train_nerfstudio(cfg: PipelineConfig, data_dir: Path, output_dir: Path) -> Path:
-    """Train via nerfstudio's splatfacto."""
-    ns_train = shutil.which("ns-train")
-    if not ns_train:
-        raise RuntimeError("ns-train not found. Install: pip install nerfstudio")
+def _find_ns(name: str) -> str:
+    try:
+        return find_executable(name)
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"{name} not found. {NERFSTUDIO_HINT}") from e
 
-    cmd = [
-        ns_train, "splatfacto",
-        "--data", str(data_dir),
-        "--output-dir", str(output_dir),
-        "--max-num-iterations", str(cfg.max_iterations),
-        "--pipeline.model.sh-degree", "2",
-    ]
-    log.info(f"Training 3DGS (nerfstudio/splatfacto, {cfg.max_iterations} iters)")
-    log.info(f"Command: {' '.join(cmd)}")
 
-    # Training can take hours — stream output
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+def _find_config_yml(train_output: Path) -> Path | None:
+    """Find the config.yml ns-train wrote, newest first."""
+    configs = sorted(
+        train_output.rglob("config.yml"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
     )
-    last_line = ""
-    for line in process.stdout:
-        line = line.rstrip()
-        if line:
-            last_line = line
-            if "Step" in line or "loss" in line.lower():
-                log.info(line)
-    process.wait()
-    if process.returncode != 0:
-        raise RuntimeError(f"Training failed (exit {process.returncode}). Last output: {last_line}")
-
-    # Find the trained model output
-    # nerfstudio outputs to output_dir/<experiment_name>/<timestamp>/
-    model_dir = _find_nerfstudio_output(output_dir)
-    log.info(f"Model trained: {model_dir}")
-    return model_dir
+    return configs[0] if configs else None
 
 
-def _train_opensplat(cfg: PipelineConfig, data_dir: Path, output_dir: Path) -> Path:
-    """Train via OpenSplat."""
-    opensplat = shutil.which("opensplat")
-    if not opensplat:
-        raise RuntimeError("opensplat not found. Build from: github.com/pierotofy/OpenSplat")
+def train(cfg: SplatCraftConfig) -> Path:
+    """Train 3D Gaussians with splatfacto and export them to a .ply.
 
-    model_path = output_dir / "model.ply"
-    cmd = [
-        opensplat, str(data_dir),
-        "-o", str(output_dir),
-        "--max-iters", str(cfg.max_iterations),
-    ]
-    log.info(f"Training 3DGS (OpenSplat, {cfg.max_iterations} iters)")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-    if result.returncode != 0:
-        raise RuntimeError(f"OpenSplat failed:\n{result.stderr}")
-    return output_dir
+    Expects COLMAP output at cfg.colmap_dir (transforms.json + images/).
+    Returns the path to the exported gaussians.ply.
+    """
+    cfg.ensure_dirs()
 
+    transforms = cfg.colmap_dir / "transforms.json"
+    if not transforms.exists():
+        raise FileNotFoundError(f"transforms.json not found at {transforms}")
 
-def _train_original(cfg: PipelineConfig, data_dir: Path, output_dir: Path) -> Path:
-    """Train via original gaussian-splatting implementation."""
-    # The original implementation expects a specific directory structure
-    cmd = [
-        "python", "-m", "train",
-        "-s", str(data_dir),
-        "-m", str(output_dir),
-        "--iterations", str(cfg.max_iterations),
-    ]
-    log.info(f"Training 3DGS (original, {cfg.max_iterations} iters)")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-    if result.returncode != 0:
-        raise RuntimeError(f"Original 3DGS training failed:\n{result.stderr}")
-    return output_dir
+    images_dir = cfg.colmap_dir / "images"
+    if not images_dir.exists():
+        raise FileNotFoundError(f"images/ not found at {images_dir}")
 
+    train_output = cfg.output_dir / "nerfstudio_output"
 
-def _find_nerfstudio_output(output_dir: Path) -> Path:
-    """Find nerfstudio's actual model output directory."""
-    # nerfstudio creates output_dir/method_name/timestamp/
-    for method_dir in output_dir.iterdir():
-        if method_dir.is_dir():
-            timestamps = sorted(method_dir.iterdir(), key=lambda p: p.stat().st_mtime)
-            if timestamps:
-                return timestamps[-1]
-    # If no subdirectory structure, assume output_dir itself
-    return output_dir
+    log.info("Training splatfacto: %d iterations, SH degree %d", cfg.iterations, cfg.sh_degree)
+    run_streaming(
+        [
+            _find_ns("ns-train"), "splatfacto",
+            "--data", str(cfg.colmap_dir),
+            "--output-dir", str(train_output),
+            "--max-num-iterations", str(cfg.iterations),
+            "--pipeline.model.sh-degree", str(cfg.sh_degree),
+            "--viewer.quit-on-train-completion", "True",
+        ],
+        not_found_hint=NERFSTUDIO_HINT,
+    )
+
+    config_yml = _find_config_yml(train_output)
+    if config_yml is None:
+        raise RuntimeError(
+            f"ns-train exited cleanly but wrote no config.yml under {train_output}. "
+            f"Nothing to export."
+        )
+    log.info("Trained model config: %s", config_yml)
+
+    # ns-train never emits a .ply -- this is the step that actually produces one.
+    log.info("Exporting Gaussians to .ply")
+    run_streaming(
+        [
+            _find_ns("ns-export"), "gaussian-splat",
+            "--load-config", str(config_yml),
+            "--output-dir", str(cfg.gaussians_dir),
+        ],
+        not_found_hint=NERFSTUDIO_HINT,
+    )
+
+    splat_ply = cfg.gaussians_dir / "splat.ply"
+    if not splat_ply.exists():
+        raise RuntimeError(
+            f"ns-export gaussian-splat produced no splat.ply in {cfg.gaussians_dir}"
+        )
+
+    gaussians_ply = cfg.gaussians_dir / "gaussians.ply"
+    splat_ply.replace(gaussians_ply)
+
+    size_mb = gaussians_ply.stat().st_size / (1024 * 1024)
+    log.info("Training complete: %s (%.1f MB)", gaussians_ply, size_mb)
+    return gaussians_ply

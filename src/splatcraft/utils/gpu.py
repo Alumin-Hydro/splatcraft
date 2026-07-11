@@ -1,10 +1,9 @@
 """GPU detection and memory utilities."""
 from __future__ import annotations
 
-import subprocess
 import shutil
+import subprocess
 from dataclasses import dataclass
-from pathlib import Path
 
 
 @dataclass
@@ -51,7 +50,7 @@ def check_vram(required_mb: int = 8000) -> tuple[bool, str]:
             f"{gpu.name}: {gpu.vram_free_mb}MB free, need {required_mb}MB. "
             f"Close other GPU apps and try again."
         )
-    return True, f"{gpu.name}: {gpu.vram_free_mb}MB free ✓"
+    return True, f"{gpu.name}: {gpu.vram_free_mb}MB free"
 
 
 def require_gpu(min_vram_mb: int = 8000) -> GPUInfo:
@@ -61,6 +60,6 @@ def require_gpu(min_vram_mb: int = 8000) -> GPUInfo:
         raise RuntimeError("No NVIDIA GPU detected. SplatCraft requires CUDA-capable GPU.")
     if gpu.vram_total_mb < min_vram_mb:
         raise RuntimeError(
-            f"{gpu.name} has {gpu.vram_total_mb}MB VRAM, need ≥{min_vram_mb}MB."
+            f"{gpu.name} has {gpu.vram_total_mb}MB VRAM, need >={min_vram_mb}MB."
         )
     return gpu

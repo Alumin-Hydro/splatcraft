@@ -1,1 +1,1 @@
-"""SplatCraft UI module."""
+"""SplatCraft UI."""

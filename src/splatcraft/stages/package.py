@@ -1,4 +1,5 @@
-"""Stage 7: Package everything for VRChat."""
+"""Stage 6: Package — bundle everything into a VRChat-ready package."""
+
 from __future__ import annotations
 
 import json
@@ -6,125 +7,225 @@ import logging
 import shutil
 from pathlib import Path
 
-from splatcraft.config import PipelineConfig, OutputMode
-from splatcraft.utils.vrchat import validate_for_vrchat, Platform
+from splatcraft.config import SplatCraftConfig
+from splatcraft.utils.splat_ply import count_gaussians
+from splatcraft.utils.vrchat import (
+    PerformanceRank,
+    Platform,
+    ValidationResult,
+    validate_for_vrchat,
+)
 
 log = logging.getLogger(__name__)
 
 
-def package_vrchat(
-    cfg: PipelineConfig,
-    splat_path: Path | None = None,
-    mesh_path: Path | None = None,
-    physics_dir: Path | None = None,
-) -> Path:
-    """Package all outputs into a VRChat-ready directory.
+def package_vrchat(cfg: SplatCraftConfig) -> Path:
+    """Create a VRChat package directory with all assets.
 
-    Creates a clean output folder with:
-    - .ply file (for VRChatGaussianSplatting)
-    - .obj/.fbx mesh (for avatar/world props)
-    - Physics colliders
-    - Unity setup instructions
-    - README with upload steps
-
-    Returns:
-        Path to package directory.
+    Structure:
+      vrchat_package/
+        gaussians.ply          (for VRChatGaussianSplatting)
+        mesh.obj               (mesh/both mode)
+        collision.obj          (if physics generated)
+        metadata.json
+        README.md
+        unity_setup.md
     """
-    pkg_dir = cfg.output_dir / "vrchat_package"
-    pkg_dir.mkdir(parents=True, exist_ok=True)
+    cfg.ensure_dirs()
+    pkg_dir = cfg.package_dir
+    wants_mesh = cfg.mode in ("mesh", "both")
 
-    files = {}
+    # The package is entirely derived, so rebuild it rather than layering this run's
+    # output over the last one's -- otherwise a `splat` run still ships the mesh.obj a
+    # previous `both` run left behind, contradicting its own metadata.
+    if pkg_dir.exists():
+        shutil.rmtree(pkg_dir)
+    pkg_dir.mkdir(parents=True)
 
-    # Copy splat
-    if splat_path and splat_path.exists():
-        dest = pkg_dir / splat_path.name
-        shutil.copy2(splat_path, dest)
-        files["splat"] = str(dest)
-        log.info(f"Packaged splat: {dest}")
+    ply_src = cfg.output_dir / "gaussians.ply"
+    has_splat = ply_src.exists()
+    if has_splat:
+        shutil.copy2(ply_src, pkg_dir / "gaussians.ply")
+        log.info("Copied gaussians.ply to package")
 
-    # Copy mesh
-    if mesh_path and mesh_path.exists():
-        dest = pkg_dir / mesh_path.name
-        shutil.copy2(mesh_path, dest)
-        files["mesh"] = str(dest)
-        log.info(f"Packaged mesh: {dest}")
+    # Only ship the mesh if this run was actually asked for one -- a stale mesh.obj
+    # from a previous `both` run must not leak into a `splat` package.
+    mesh_src = cfg.mesh_dir / "mesh.obj"
+    has_mesh = wants_mesh and mesh_src.exists()
+    if has_mesh:
+        shutil.copy2(mesh_src, pkg_dir / "mesh.obj")
+        log.info("Copied mesh.obj to package")
 
-    # Copy physics
-    if physics_dir and physics_dir.exists():
-        physics_dest = pkg_dir / "physics"
-        if physics_dest.exists():
-            shutil.rmtree(physics_dest)
-        shutil.copytree(physics_dir, physics_dest)
-        files["physics"] = str(physics_dest)
-        log.info(f"Packaged physics: {physics_dest}")
+    collision_src = cfg.mesh_dir / "collision.obj"
+    has_physics = wants_mesh and collision_src.exists()
+    if has_physics:
+        shutil.copy2(collision_src, pkg_dir / "collision.obj")
+        log.info("Copied collision.obj to package")
 
-    # Generate README
-    readme = _generate_readme(cfg, files)
-    with open(pkg_dir / "README.md", "w") as f:
-        f.write(readme)
+    validation = _validate_mesh(pkg_dir / "mesh.obj", cfg) if has_mesh else None
 
-    # Generate package info
-    info = {
-        "splatcraft_version": "0.1.0",
-        "output_mode": cfg.output_mode.value,
-        "platform": cfg.target_platform.value,
-        "files": files,
+    metadata = {
+        "name": "SplatCraft Export",
+        "version": "0.1.0",
+        "mode": cfg.mode,
+        "platform": cfg.platform,
+        "rank": cfg.rank,
+        "num_gaussians": count_gaussians(pkg_dir / "gaussians.ply") if has_splat else 0,
+        "has_mesh": has_mesh,
+        "has_physics": has_physics,
     }
-    with open(pkg_dir / "package_info.json", "w") as f:
-        json.dump(info, f, indent=2)
+    if validation is not None:
+        metadata["vrchat"] = {
+            "triangles": validation.triangles,
+            "actual_rank": validation.rank.value,
+            "passes": validation.passes,
+            "issues": validation.issues,
+        }
+    (pkg_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
 
-    log.info(f"VRChat package: {pkg_dir}")
+    _write_readme(pkg_dir, cfg, metadata, validation)
+    _write_unity_setup(pkg_dir, cfg)
+
+    log.info("VRChat package created at %s", pkg_dir)
     return pkg_dir
 
 
-def _generate_readme(cfg: PipelineConfig, files: dict) -> str:
-    """Generate upload instructions."""
-    sections = ["# SplatCraft VRChat Package\n"]
+def _validate_mesh(mesh_path: Path, cfg: SplatCraftConfig) -> ValidationResult | None:
+    """Check the packaged mesh against VRChat's performance limits."""
+    import trimesh
 
-    if "splat" in files:
-        sections.append("""## Option A: Gaussian Splat Rendering (Worlds)
+    try:
+        mesh = trimesh.load(str(mesh_path), force="mesh")
+    except Exception as e:
+        log.warning("Could not measure mesh for VRChat validation: %s", e)
+        return None
 
-This uses VRChat's native 3DGS support for photorealistic rendering.
+    result = validate_for_vrchat(
+        triangles=len(mesh.faces),
+        materials=1,
+        bones=0,
+        platform=Platform(cfg.platform),
+        target_rank=PerformanceRank(cfg.rank),
+    )
 
-### Setup:
-1. Install [VRChatGaussianSplatting](https://github.com/MichaelMoroz/VRChatGaussianSplatting) Unity package
-2. Open your VRChat world project in Unity
-3. Drag the `.ply` file into Unity's Project window
-4. The package auto-generates a prefab with materials
-5. Place the prefab in your world scene
-6. Upload via VRChat SDK → Builder → Build & Publish
+    if result.passes:
+        log.info(
+            "VRChat check: %d triangles, rank %s (target %s/%s) OK",
+            result.triangles, result.rank.value, cfg.platform, cfg.rank,
+        )
+    else:
+        for issue in result.issues:
+            log.warning("VRChat check: %s", issue)
+        log.warning("Mesh ranks as %s, below the %s target", result.rank.value, cfg.rank)
 
-### Notes:
-- Best for static objects (furniture, decorations, landmarks)
-- No physics — use colliders separately if needed
-- MSAA must be OFF in project settings
-- Works on PC and Quest (with limitations)
-""")
+    return result
 
-    if "mesh" in files:
-        sections.append(f"""## Option B: Mesh with Physics (Avatars/Props)
 
-Traditional mesh-based asset with auto-generated colliders.
+def _write_readme(
+    pkg_dir: Path,
+    cfg: SplatCraftConfig,
+    metadata: dict,
+    validation: ValidationResult | None,
+) -> None:
+    lines = [
+        "# SplatCraft VRChat Package",
+        "",
+        "## Contents",
+    ]
+    if metadata["num_gaussians"]:
+        lines.append(
+            f"- `gaussians.ply` - 3D Gaussian Splatting data "
+            f"({metadata['num_gaussians']:,} Gaussians)"
+        )
+    if metadata["has_mesh"]:
+        lines.append("- `mesh.obj` - Extracted surface mesh")
+    if metadata["has_physics"]:
+        lines.append("- `collision.obj` - Convex collision body")
+    lines.append("- `unity_setup.md` - Unity import steps")
 
-### Setup:
-1. Import the `.obj` file into Blender or Unity
-2. Import physics colliders from `physics/` folder
-3. For avatars: Set up Humanoid rig → Add VRCAvatarDescriptor
-4. For props: Attach to world or avatar
-5. Upload via VRChat SDK
+    lines += [
+        "",
+        "## VRChat Setup (Splat)",
+        "",
+        "1. Install [VRChatGaussianSplatting]"
+        "(https://github.com/MichaelMoroz/VRChatGaussianSplatting)",
+        "2. Create a GameObject with the GaussianSplatRenderer component",
+        "3. Assign `gaussians.ply` as the splat asset",
+        "4. Position and scale as needed",
+    ]
 
-### Performance:
-- Platform: {cfg.target_platform.value}
-- Target rank: {cfg.target_rank.value}
-- Use VRChat's Avatar Performance Rank to verify
-""")
+    if metadata["has_mesh"]:
+        lines += [
+            "",
+            "## VRChat Setup (Mesh)",
+            "",
+            "1. Import `mesh.obj` into Unity",
+            "2. Set up materials and textures",
+        ]
+        if metadata["has_physics"]:
+            lines.append("3. Add a MeshCollider and assign `collision.obj`")
+        lines.append("4. Upload via the VRChat SDK")
 
-    sections.append("""## Troubleshooting
+    lines += [
+        "",
+        "## Settings",
+        f"- Mode: {cfg.mode}",
+        f"- Platform: {cfg.platform}",
+        f"- Quality target: {cfg.rank}",
+    ]
 
-- **Splat looks weird**: Ensure photos cover all angles, good lighting, no motion blur
-- **Mesh has holes**: Try more input images or different COLMAP settings
-- **Physics colliders too complex**: Reduce CoACD threshold or max parts
-- **Quest not working**: Check polygon limits (7.5k for Excellent)
-""")
+    if validation is not None:
+        status = "PASS" if validation.passes else "OVER BUDGET"
+        lines += [
+            "",
+            "## Performance",
+            f"- Triangles: {validation.triangles:,}",
+            f"- VRChat rank: **{validation.rank.value}** ({status})",
+        ]
+        for issue in validation.issues:
+            lines.append(f"- {issue}")
 
-    return "\n".join(sections)
+    (pkg_dir / "README.md").write_text("\n".join(lines) + "\n")
+
+
+def _write_unity_setup(pkg_dir: Path, cfg: SplatCraftConfig) -> None:
+    lines = [
+        "# Unity Setup Guide",
+        "",
+        "## Gaussian Splatting",
+        "",
+        "```",
+        "1. Open Unity 2022.3+ with the VRChat SDK3",
+        "2. Import the VRChatGaussianSplatting package",
+        "3. Create an empty GameObject",
+        "4. Add Component -> GaussianSplatRenderer",
+        '5. Set "File" to gaussians.ply',
+        "6. Adjust scale/position in the scene",
+        "7. Upload via the VRChat SDK",
+        "```",
+    ]
+
+    if cfg.mode in ("mesh", "both"):
+        lines += [
+            "",
+            "## Mesh",
+            "",
+            "```",
+            "1. Import mesh.obj into Unity (Assets -> Import New Asset)",
+            "2. Drag it into the scene",
+            "3. Add a MeshCollider component",
+            "4. Assign collision.obj as the collider mesh (if present)",
+            "5. Assign a material/shader",
+            "6. Upload via the VRChat SDK",
+            "```",
+        ]
+
+    lines += [
+        "",
+        "## Notes",
+        f"- Platform: {cfg.platform}",
+        f"- Quality target: {cfg.rank}",
+        "- Test in a private world before publishing",
+    ]
+
+    (pkg_dir / "unity_setup.md").write_text("\n".join(lines) + "\n")

@@ -1,57 +1,86 @@
-"""Configuration for SplatCraft pipeline."""
+"""SplatCraft pipeline configuration."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
-
-from splatcraft.utils.vrchat import Platform, PerformanceRank
-
-
-class OutputMode(Enum):
-    SPLAT = "splat"        # .ply for VRChatGaussianSplatting (no mesh needed)
-    MESH = "mesh"          # .obj/.fbx with physics colliders
-    BOTH = "both"          # Both splat and mesh
-
-
-class TrainBackend(Enum):
-    NERFSTUDIO = "nerfstudio"   # nerfstudio + gsplat (recommended)
-    OPENSPLAT = "opensplat"     # OpenSplat (C++, cross-platform)
-    ORIGINAL = "original"       # Original reference implementation
+from typing import Literal
 
 
 @dataclass
-class PipelineConfig:
-    """Full pipeline configuration."""
-    # Input
-    input_dir: Path = field(default_factory=lambda: Path("input"))
+class SplatCraftConfig:
+    """Master config for the entire pipeline."""
+
+    # === I/O ===
+    input_dir: Path
     output_dir: Path = field(default_factory=lambda: Path("output"))
 
-    # Output mode
-    output_mode: OutputMode = OutputMode.BOTH
+    # === Pipeline mode ===
+    mode: Literal["splat", "mesh", "both"] = "both"
 
-    # Training
-    backend: TrainBackend = TrainBackend.NERFSTUDIO
-    max_iterations: int = 30_000
-    resolution: int = 1  # 1=full, 2=half, 4=quarter
+    # === Preprocess (COLMAP) ===
+    colmap_binary: str = "colmap"  # or full path
+    camera_model: Literal["OPENCV", "SIMPLE_PINHOLE", "PINHOLE"] = "OPENCV"
 
-    # Mesh extraction
-    extract_high_poly: bool = False  # SuGaR: True=1M verts, False=200k
+    # === Train (3DGS) ===
+    # Training runs as an `ns-train splatfacto` subprocess; only the knobs we actually
+    # forward on the command line belong here.
+    iterations: int = 30_000
+    sh_degree: int = 3
 
-    # Optimization
-    target_platform: Platform = Platform.PC
-    target_rank: PerformanceRank = PerformanceRank.GOOD
-    texture_size: int = 2048
+    # === Export ===
+    export_ply: bool = True
 
-    # Physics
-    generate_colliders: bool = True
-    collider_method: str = "coacd"  # "coacd" or "vhacd"
+    # === Extract (mesh via Poisson reconstruction) ===
+    target_face_count: int = 30_000
+    # Gaussians fainter than this contribute noise, not surface. Applied to the
+    # sigmoid of the stored opacity logit.
+    mesh_opacity_threshold: float = 0.1
+    # Poisson octree depth. Higher = finer detail and a much bigger mesh.
+    poisson_depth: int = 9
 
-    # Paths (auto-populated)
-    work_dir: Path = field(default_factory=lambda: Path(".splatcraft_work"))
+    # === Physics (CoACD) ===
+    coacd_threshold: float = 0.05
+    max_convex_hulls: int = 32
+    # CoACD takes minutes on a Poisson-derived mesh and offers no knob to bound it, so
+    # bound it from outside. On expiry we fall back to a convex hull.
+    coacd_timeout_s: int = 300
 
-    def intermediate_dir(self, stage: str) -> Path:
-        """Get intermediate output directory for a stage."""
-        d = self.work_dir / stage
-        d.mkdir(parents=True, exist_ok=True)
-        return d
+    # === Package ===
+    platform: Literal["pc", "quest"] = "pc"
+    rank: Literal["excellent", "good", "medium", "poor"] = "good"
+
+    # === Runtime ===
+    device: str = "cuda"
+    verbose: bool = False
+
+    @property
+    def work_dir(self) -> Path:
+        return self.output_dir / ".splatcraft_work"
+
+    @property
+    def colmap_dir(self) -> Path:
+        return self.work_dir / "colmap"
+
+    @property
+    def gaussians_dir(self) -> Path:
+        return self.work_dir / "gaussians"
+
+    @property
+    def mesh_dir(self) -> Path:
+        return self.work_dir / "mesh"
+
+    @property
+    def package_dir(self) -> Path:
+        return self.output_dir / "vrchat_package"
+
+    def ensure_dirs(self) -> None:
+        for d in [
+            self.output_dir,
+            self.work_dir,
+            self.colmap_dir,
+            self.gaussians_dir,
+            self.mesh_dir,
+            self.package_dir,
+        ]:
+            d.mkdir(parents=True, exist_ok=True)

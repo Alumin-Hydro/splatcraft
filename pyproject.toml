@@ -12,18 +12,17 @@ license = { text = "MIT" }
 dependencies = [
     "typer>=0.9",
     "rich>=13.0",
-    "pillow>=10.0",
     "numpy>=1.24",
-    "trimesh>=4.0",
-    "pyyaml>=6.0",
+    "plyfile>=1.0",   # read the 3DGS .ply
+    "trimesh>=4.0",   # mesh IO + collision assembly
+    "open3d>=0.18",   # Poisson surface reconstruction, decimation
+    "coacd>=1.0",     # convex decomposition for the collider
 ]
 
 [project.optional-dependencies]
+# Training shells out to nerfstudio's ns-train / ns-export and needs COLMAP on PATH.
+train = ["nerfstudio>=1.1"]
 gui = ["gradio>=4.0"]
-gpu = [
-    "torch>=2.1",
-    "gsplat>=1.0",
-]
 dev = ["pytest>=7.0", "ruff>=0.1"]
 
 [project.scripts]

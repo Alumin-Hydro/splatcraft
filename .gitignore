@@ -10,3 +10,16 @@ output/
 *.ply
 *.obj
 .ruff_cache/
+.venv/
+
+# Local data + scratch runs
+datasets/
+test_input/
+test_frames/
+test_output/
+test_run/
+*.log
+
+# Upstream clone kept alongside the project; it carries its own .git,
+# so committing it would leave a broken gitlink.
+gsplat/

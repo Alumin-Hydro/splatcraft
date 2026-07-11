@@ -1,130 +1,114 @@
-"""Stage 4: Extract mesh from 3DGS via SuGaR."""
+"""Stage 4: Extract — reconstruct a surface mesh from the trained Gaussians.
+
+Gaussian centers form a dense, noisy point cloud. We keep the opaque ones, estimate
+normals, run screened Poisson reconstruction, trim the low-confidence shell Poisson
+inevitably balloons around the outside, then decimate to the target budget.
+"""
+
 from __future__ import annotations
 
 import logging
-import shutil
-import subprocess
 from pathlib import Path
 
-from splatcraft.config import PipelineConfig
+import numpy as np
+
+from splatcraft.config import SplatCraftConfig
+from splatcraft.utils.splat_ply import read_means_and_opacity
 
 log = logging.getLogger(__name__)
 
+# Poisson extrapolates a closed surface far past the actual samples; vertices in the
+# lowest-density tail are that artifact, not geometry.
+DENSITY_QUANTILE = 0.05
 
-def extract_mesh(cfg: PipelineConfig, model_dir: Path, data_dir: Path) -> Path:
-    """Extract textured mesh from trained 3DGS model.
+# Poisson normal estimation gets expensive well before this, and the extra points add
+# no surface detail.
+MAX_POINTS = 1_500_000
 
-    Uses SuGaR (CVPR 2024) to regularize Gaussians onto surfaces,
-    then performs Poisson reconstruction to get a clean mesh.
+MIN_POINTS = 100
 
-    Args:
-        cfg: Pipeline configuration.
-        model_dir: Path to trained 3DGS model.
-        data_dir: Path to COLMAP-processed data (for camera poses).
 
-    Returns:
-        Path to extracted .obj mesh file.
+def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
+    """Extract a surface mesh from the trained Gaussians.
+
+    Returns the path to mesh.obj, or None if there was nothing to reconstruct.
     """
-    output_dir = cfg.intermediate_dir("mesh")
+    cfg.ensure_dirs()
+    import open3d as o3d
 
-    # Try SuGaR first
-    sugar = _find_sugar()
-    if sugar:
-        return _extract_sugar(sugar, cfg, model_dir, data_dir, output_dir)
+    gaussians_ply = cfg.gaussians_dir / "gaussians.ply"
+    if not gaussians_ply.exists():
+        raise FileNotFoundError(f"Gaussians not found at {gaussians_ply}")
 
-    # Try nerfstudio's mesh export as fallback
-    ns_export = shutil.which("ns-export")
-    if ns_export:
-        return _extract_nerfstudio_mesh(ns_export, cfg, model_dir, output_dir)
+    mesh_path = cfg.mesh_dir / "mesh.obj"
 
-    raise RuntimeError(
-        "No mesh extraction tool found.\n"
-        "Install SuGaR: git clone https://github.com/Anttwo/SuGaR && cd SuGaR && pip install -e .\n"
-        "Or install nerfstudio for basic mesh export."
+    xyz, alpha = read_means_and_opacity(gaussians_ply)
+    log.info("Loaded %d Gaussians", len(xyz))
+
+    points = xyz[alpha > cfg.mesh_opacity_threshold]
+    log.info(
+        "Kept %d Gaussians with alpha > %.3f (dropped %d)",
+        len(points), cfg.mesh_opacity_threshold, len(xyz) - len(points),
     )
 
+    if len(points) < MIN_POINTS:
+        log.warning(
+            "Only %d Gaussians above the opacity threshold -- too sparse to "
+            "reconstruct a surface. Skipping mesh.",
+            len(points),
+        )
+        return None
 
-def _find_sugar() -> str | None:
-    """Find SuGaR installation."""
-    # Check if sugar is importable
-    try:
-        import importlib
-        importlib.import_module("sugar")
-        return "sugar"
-    except ImportError:
-        pass
-    # Check for the script directly
-    sugar_script = shutil.which("sugar_train_extract")
-    return sugar_script
+    if len(points) > MAX_POINTS:
+        stride = len(points) // MAX_POINTS + 1
+        points = points[::stride]
+        log.info("Subsampled to %d points for reconstruction", len(points))
 
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(points)
 
-def _extract_sugar(
-    sugar: str, cfg: PipelineConfig, model_dir: Path, data_dir: Path, output_dir: Path,
-) -> Path:
-    """Extract mesh via SuGaR."""
-    # SuGaR expects nerfstudio config or a specific directory structure
-    config_files = list(model_dir.rglob("config.yml"))
+    # Poisson needs oriented normals; unoriented ones produce an inside-out surface.
+    log.info("Estimating normals")
+    pcd.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=30))
+    pcd.orient_normals_consistent_tangent_plane(k=15)
 
-    poly_flag = "--high_poly" if cfg.extract_high_poly else ""
-    cmd = [
-        "python", "-m", "sugar_trainers.sugar_gui",
-        "-s", str(data_dir),
-        "-c", str(config_files[0]) if config_files else str(model_dir),
-        "-o", str(output_dir),
-        "--poly_flag", "1" if cfg.extract_high_poly else "0",
-    ]
-    # Remove empty strings
-    cmd = [c for c in cmd if c]
+    log.info("Poisson reconstruction (depth=%d)", cfg.poisson_depth)
+    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
+        pcd, depth=cfg.poisson_depth,
+    )
 
-    log.info(f"Extracting mesh via SuGaR ({'high' if cfg.extract_high_poly else 'low'} poly)")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-    if result.returncode != 0:
-        raise RuntimeError(f"SuGaR extraction failed:\n{result.stderr}")
+    densities = np.asarray(densities)
+    if densities.size:
+        cutoff = np.quantile(densities, DENSITY_QUANTILE)
+        before = len(mesh.triangles)
+        mesh.remove_vertices_by_mask(densities < cutoff)
+        log.info(
+            "Trimmed low-density shell: %d -> %d triangles",
+            before, len(mesh.triangles),
+        )
 
-    # Find output .obj
-    obj_files = list(output_dir.rglob("*.obj"))
-    if obj_files:
-        best = max(obj_files, key=lambda p: p.stat().st_size)
-        final = output_dir / "splatcraft_mesh.obj"
-        if best != final:
-            shutil.copy2(best, final)
-        log.info(f"Extracted mesh: {final}")
-        return final
+    if len(mesh.triangles) == 0:
+        log.warning("Poisson reconstruction produced no geometry. Skipping mesh.")
+        return None
 
-    raise FileNotFoundError(f"SuGaR ran but no .obj found in {output_dir}")
+    if len(mesh.triangles) > cfg.target_face_count:
+        log.info(
+            "Decimating %d -> %d triangles",
+            len(mesh.triangles), cfg.target_face_count,
+        )
+        mesh = mesh.simplify_quadric_decimation(cfg.target_face_count)
 
+    mesh.remove_degenerate_triangles()
+    mesh.remove_duplicated_vertices()
+    mesh.remove_duplicated_triangles()
+    mesh.remove_unreferenced_vertices()
+    mesh.compute_vertex_normals()
 
-def _extract_nerfstudio_mesh(
-    ns_export: str, cfg: PipelineConfig, model_dir: Path, output_dir: Path,
-) -> Path:
-    """Extract mesh via nerfstudio's tsdf or poisson export."""
-    config_files = list(model_dir.rglob("config.yml"))
-    if not config_files:
-        raise FileNotFoundError(f"No config.yml in {model_dir}")
+    if not o3d.io.write_triangle_mesh(str(mesh_path), mesh):
+        raise RuntimeError(f"Failed to write mesh to {mesh_path}")
 
-    cmd = [
-        ns_export, "tsdf",
-        "--load-config", str(config_files[0]),
-        "--output-dir", str(output_dir),
-        "--num-pixels-per-side", "2048",
-    ]
-    log.info("Extracting mesh via nerfstudio TSDF")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-    if result.returncode != 0:
-        # Try poisson as fallback
-        cmd[1] = "poisson"
-        log.info("TSDF failed, trying poisson...")
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if result.returncode != 0:
-            raise RuntimeError(f"nerfstudio mesh export failed:\n{result.stderr}")
-
-    # Find output mesh
-    for ext in ["*.obj", "*.ply", "*.glb"]:
-        meshes = list(output_dir.glob(ext))
-        if meshes:
-            final = output_dir / "splatcraft_mesh.obj"
-            shutil.copy2(meshes[0], final)
-            log.info(f"Extracted mesh: {final}")
-            return final
-
-    raise FileNotFoundError(f"No mesh found in {output_dir}")
+    log.info(
+        "Mesh saved to %s (%d vertices, %d triangles)",
+        mesh_path, len(mesh.vertices), len(mesh.triangles),
+    )
+    return mesh_path
