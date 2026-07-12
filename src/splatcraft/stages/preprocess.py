@@ -21,6 +21,7 @@ from pathlib import Path
 from splatcraft.config import SplatCraftConfig
 from splatcraft.utils.colmap import COLMAP_HINT, colmap_env, find_colmap
 from splatcraft.utils.proc import run_streaming
+from splatcraft.utils.video import extract_frames, is_video
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ def _collect_images(input_dir: Path, exclude: Path | None = None) -> list[Path]:
     return images
 
 
-def _input_fingerprint(images: list[Path], input_dir: Path, camera_model: str) -> str:
+def _images_fingerprint(images: list[Path], input_dir: Path, camera_model: str) -> str:
     """Identify the photo set a COLMAP workspace was built from.
 
     Keyed on relative path + size + mtime rather than content: re-hashing gigabytes of
@@ -77,13 +78,28 @@ def _input_fingerprint(images: list[Path], input_dir: Path, camera_model: str) -
     return h.hexdigest()
 
 
-def _reset_workspace(colmap_dir: Path) -> None:
-    """Clear every COLMAP artifact that describes the previous photo set."""
-    shutil.rmtree(colmap_dir / "images", ignore_errors=True)
-    shutil.rmtree(colmap_dir / "sparse", ignore_errors=True)
-    (colmap_dir / "database.db").unlink(missing_ok=True)
-    (colmap_dir / "transforms.json").unlink(missing_ok=True)
-    (colmap_dir / "sparse_pc.ply").unlink(missing_ok=True)
+def _video_fingerprint(video: Path, camera_model: str, count: int) -> str:
+    """Same idea for a video input, but keyed on the file we were handed.
+
+    It has to be the video and not the extracted frames: the frames don't exist yet when
+    we need to decide whether to reuse the workspace, and re-extracting them would give
+    them fresh mtimes and invalidate the cache on every single run.
+    """
+    st = video.stat()
+    h = hashlib.sha256()
+    h.update(camera_model.encode())
+    h.update(f"video\0{video.name}\0{st.st_size}\0{st.st_mtime_ns}\0{count}\0".encode())
+    return h.hexdigest()
+
+
+def _reset_workspace(cfg: SplatCraftConfig) -> None:
+    """Clear every derived artifact that describes the previous input."""
+    shutil.rmtree(cfg.colmap_dir / "images", ignore_errors=True)
+    shutil.rmtree(cfg.colmap_dir / "sparse", ignore_errors=True)
+    shutil.rmtree(cfg.frames_dir, ignore_errors=True)
+    (cfg.colmap_dir / "database.db").unlink(missing_ok=True)
+    (cfg.colmap_dir / "transforms.json").unlink(missing_ok=True)
+    (cfg.colmap_dir / "sparse_pc.ply").unlink(missing_ok=True)
 
 
 def _stage_images(src_images: list[Path], images_dir: Path) -> None:
@@ -104,6 +120,9 @@ def _stage_images(src_images: list[Path], images_dir: Path) -> None:
 def run_colmap(cfg: SplatCraftConfig) -> Path:
     """Run COLMAP SfM and convert the result to nerfstudio's transforms.json.
 
+    `cfg.input_dir` is either a directory of photos or a single video file; a video is
+    decoded to frames first (see utils.video).
+
     Returns the COLMAP output directory, containing:
       - images/                 (copied input frames)
       - sparse/0/*.bin          (COLMAP reconstruction)
@@ -119,24 +138,49 @@ def run_colmap(cfg: SplatCraftConfig) -> Path:
     db_path = cfg.colmap_dir / "database.db"
     stamp_path = cfg.colmap_dir / "input.stamp"
 
-    src_images = _collect_images(cfg.input_dir, exclude=cfg.output_dir)
-    fingerprint = _input_fingerprint(src_images, cfg.input_dir, cfg.camera_model)
+    # A video input gets fingerprinted before its frames exist, so the two cases can't
+    # share a code path here.
+    video_input = is_video(cfg.input_dir)
+    if video_input:
+        src_images = None
+        fingerprint = _video_fingerprint(cfg.input_dir, cfg.camera_model, cfg.video_frames)
+    else:
+        src_images = _collect_images(cfg.input_dir, exclude=cfg.output_dir)
+        fingerprint = _images_fingerprint(src_images, cfg.input_dir, cfg.camera_model)
+
     staged = stamp_path.read_text(encoding="utf-8").strip() if stamp_path.exists() else None
 
     if staged == fingerprint and transforms_path.exists():
-        log.info("COLMAP output for these photos already exists, skipping")
+        log.info("COLMAP output for this input already exists, skipping")
         return cfg.colmap_dir
 
     if staged != fingerprint:
-        # Whatever is in this workspace was built from a different photo set (or from
-        # before we started stamping it, in which case we can't tell). The staged frames,
-        # the feature database and the reconstruction all describe those other photos,
-        # and COLMAP would happily build on top of them rather than replace them.
+        # Whatever is in this workspace was built from a different input (or from before
+        # we started stamping it, in which case we can't tell). The extracted frames, the
+        # staged images, the feature database and the reconstruction all describe that
+        # other input, and COLMAP would happily build on top of them rather than replace
+        # them.
         if staged is not None:
-            log.info("Input photos changed since the last run; rebuilding COLMAP workspace")
-        _reset_workspace(cfg.colmap_dir)
+            log.info("Input changed since the last run; rebuilding COLMAP workspace")
+        _reset_workspace(cfg)
     # Otherwise the fingerprint matches but transforms.json is missing: an earlier run
     # died during conversion. Keep the workspace and pick up where it left off.
+
+    if video_input:
+        # Only reachable with frames already on disk when the fingerprint matched above,
+        # i.e. the recovery path -- _reset_workspace cleared them in every other case.
+        src_images = sorted(cfg.frames_dir.glob("*.jpg"))
+        if src_images:
+            log.info("Reusing %d frames already extracted from %s",
+                     len(src_images), cfg.input_dir.name)
+        else:
+            log.info("Extracting frames from %s", cfg.input_dir.name)
+            src_images = extract_frames(cfg.input_dir, cfg.frames_dir, cfg.video_frames)
+        if len(src_images) < MIN_IMAGES:
+            raise ValueError(
+                f"Only {len(src_images)} frame(s) came out of {cfg.input_dir.name}; need "
+                f"at least {MIN_IMAGES} for structure-from-motion to have a chance."
+            )
 
     images_dir.mkdir(parents=True, exist_ok=True)
     sparse_dir.mkdir(parents=True, exist_ok=True)

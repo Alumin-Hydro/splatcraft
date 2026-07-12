@@ -38,19 +38,23 @@ def _setup_logging(verbose: bool) -> None:
 
 @app.command()
 def build(
-    input_dir: Path = typer.Argument(..., help="Input directory with photos"),
+    input_dir: Path = typer.Argument(..., help="Directory of photos, or a video file"),
     output: Path = typer.Option(Path("output"), "-o", "--output", help="Output directory"),
     mode: Literal["splat", "mesh", "both"] = typer.Option("both", "-m", "--mode"),
     iterations: int = typer.Option(30000, "-i", "--iterations"),
+    frames: int = typer.Option(
+        150, "-f", "--frames",
+        help="Frames to pull from a video input (ignored for photo directories)",
+    ),
     platform: Literal["pc", "quest"] = typer.Option("pc", "-p", "--platform"),
     rank: Literal["excellent", "good", "medium", "poor"] = typer.Option("good", "-r", "--rank"),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
 ) -> None:
-    """Build VRChat asset from photos."""
+    """Build a VRChat asset from photos or a video."""
     _setup_logging(verbose)
 
     if not input_dir.exists():
-        console.print(f"[red]Input directory not found: {input_dir}[/red]")
+        console.print(f"[red]Input not found: {input_dir}[/red]")
         raise typer.Exit(1)
 
     from splatcraft.config import SplatCraftConfig
@@ -61,6 +65,7 @@ def build(
         output_dir=output,
         mode=mode,
         iterations=iterations,
+        video_frames=frames,
         platform=platform,
         rank=rank,
         verbose=verbose,
@@ -115,6 +120,10 @@ def check() -> None:
     # can never see it. Import the module instead.
     for pkg, required in [
         ("torch", True), ("numpy", True), ("trimesh", True),
+        # scipy backs trimesh.convex_hull (the collider's fallback path) and cv2 decodes
+        # video inputs. Nothing else pulls either one in, and a build that is missing them
+        # fails deep inside a stage rather than here.
+        ("scipy", True), ("cv2", True),
         ("open3d", True), ("plyfile", True), ("coacd", False), ("gradio", False),
     ]:
         try:

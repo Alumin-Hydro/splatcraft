@@ -13,11 +13,12 @@ dependencies = [
     "typer>=0.9",
     "rich>=13.0",
     "numpy>=1.24",
-    "plyfile>=1.0",   # read the 3DGS .ply
-    "trimesh>=4.0",   # mesh IO + collision assembly
-    "scipy>=1.10",    # trimesh.convex_hull needs scipy.spatial; trimesh won't pull it in
-    "open3d>=0.18",   # Poisson surface reconstruction, decimation
-    "coacd>=1.0",     # convex decomposition for the collider
+    "plyfile>=1.0",         # read the 3DGS .ply
+    "trimesh>=4.0",         # mesh IO + collision assembly
+    "scipy>=1.10",          # trimesh.convex_hull needs scipy.spatial; trimesh won't pull it in
+    "open3d>=0.18",         # Poisson surface reconstruction, decimation
+    "coacd>=1.0",           # convex decomposition for the collider
+    "opencv-python>=4.8",   # video -> frames; there is no ffmpeg on the target machines
 ]
 
 [project.optional-dependencies]

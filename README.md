@@ -26,6 +26,9 @@ splatcraft check
 # 构建（从照片到VRChat资产）
 splatcraft build ./my_photos -o ./output
 
+# 也可以直接喂一段视频，自动抽帧
+splatcraft build ./my_video.mp4 -o ./output
+
 # 启动Web UI
 splatcraft gui
 ```
@@ -33,7 +36,7 @@ splatcraft gui
 ## Pipeline
 
 ```
-📸 照片输入 (≥3张)
+📸 照片输入 (≥3张)  或  🎬 视频输入 (自动抽帧)
     ↓
 🔍 COLMAP 预处理 (相机位姿估计 → transforms.json)
     ↓
@@ -61,13 +64,14 @@ splatcraft gui
 ## CLI 参数
 
 ```bash
-splatcraft build <input_dir> [options]
+splatcraft build <input> [options]      # <input> = 照片目录 或 视频文件
 
 Options:
   -o, --output PATH       输出目录 (default: output)
   -m, --mode MODE         splat | mesh | both (default: both)
                           splat 模式跳过 Mesh 提取和碰撞体生成
   -i, --iterations N      训练轮次 (default: 30000)
+  -f, --frames N          视频抽帧数 (default: 150；照片目录输入时忽略)
   -p, --platform PLAT     pc | quest (default: pc)
   -r, --rank RANK         excellent | good | medium | poor (default: good)
   -v, --verbose           详细日志
@@ -75,6 +79,15 @@ Options:
 
 `--platform` / `--rank` 决定打包时的 VRChat 性能校验标准（三角面数上限），
 结果写入 `metadata.json`，超标会在日志中告警。
+
+### 视频输入
+
+手持视频里大量帧是运动模糊的，而糊掉的帧对 SfM 来说比没有还糟——COLMAP 在上面找不到
+稳定特征。所以抽帧**不是均匀抽**：把视频切成 `--frames` 个时间窗，每个窗里取拉普拉斯
+方差最高（最锐利）的那一帧。抽出的帧留在 `<output>/.splatcraft_work/frames/`，可以直接查看。
+
+帧数是个权衡：帧越多重叠越好，但匹配是穷举的、代价按 O(n²) 涨（150 帧 ≈ 1.1 万对）；
+同时窗口变小，能挑的余地也变小。视频较短时可以调低 `--frames` 换取更狠的清晰度筛选。
 
 ## 依赖
 

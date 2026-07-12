@@ -12,6 +12,7 @@ class SplatCraftConfig:
     """Master config for the entire pipeline."""
 
     # === I/O ===
+    # A directory of photos, or a single video file -- see utils.video.is_video.
     input_dir: Path
     output_dir: Path = field(default_factory=lambda: Path("output"))
 
@@ -21,6 +22,9 @@ class SplatCraftConfig:
     # === Preprocess (COLMAP) ===
     colmap_binary: str = "colmap"  # or full path
     camera_model: Literal["OPENCV", "SIMPLE_PINHOLE", "PINHOLE"] = "OPENCV"
+    # Frames to pull out of a video input. More frames means more overlap for COLMAP, but
+    # matching is exhaustive and therefore quadratic -- 150 frames is 11k pairs, 300 is 45k.
+    video_frames: int = 150
 
     # === Train (3DGS) ===
     # Training runs as an `ns-train splatfacto` subprocess; only the knobs we actually
@@ -61,6 +65,11 @@ class SplatCraftConfig:
     @property
     def colmap_dir(self) -> Path:
         return self.work_dir / "colmap"
+
+    @property
+    def frames_dir(self) -> Path:
+        """Where frames extracted from a video input land. Empty for photo inputs."""
+        return self.work_dir / "frames"
 
     @property
     def gaussians_dir(self) -> Path:
