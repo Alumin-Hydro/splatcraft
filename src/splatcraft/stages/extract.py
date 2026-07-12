@@ -41,6 +41,11 @@ def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
         raise FileNotFoundError(f"Gaussians not found at {gaussians_ply}")
 
     mesh_path = cfg.mesh_dir / "mesh.obj"
+    # Drop any mesh from a previous run up front. Every exit below other than a
+    # successful write means "this run produced no mesh", and the only way for the
+    # stages after us to tell that apart from "a previous run produced one" is for
+    # the file to be gone.
+    mesh_path.unlink(missing_ok=True)
 
     xyz, alpha = read_means_and_opacity(gaussians_ply)
     log.info("Loaded %d Gaussians", len(xyz))
@@ -71,6 +76,19 @@ def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
     log.info("Estimating normals")
     pcd.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=30))
     pcd.orient_normals_consistent_tangent_plane(k=15)
+
+    # That leaves the normals mutually consistent but the *global* sign undetermined:
+    # it propagates outward from one seed over an MST, and a Gaussian cloud always has
+    # floaters, so the seed can land on one and hand the whole object the inward sign.
+    # Settle the one remaining bit by voting against the centroid.
+    #
+    # Do not try to detect this after the fact from the mesh's signed volume -- the
+    # floaters contribute their own closed volumes and swamp it.
+    normals = np.asarray(pcd.normals)
+    centered = points - points.mean(axis=0)
+    if np.einsum("ij,ij->i", normals, centered).sum() < 0:
+        log.info("Normals resolved inward; flipping to face outward")
+        pcd.normals = o3d.utility.Vector3dVector(-normals)
 
     log.info("Poisson reconstruction (depth=%d)", cfg.poisson_depth)
     mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(

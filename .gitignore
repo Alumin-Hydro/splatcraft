@@ -17,7 +17,7 @@ datasets/
 test_input/
 test_frames/
 test_output/
-test_run/
+test_run*/
 *.log
 
 # Upstream clone kept alongside the project; it carries its own .git,

@@ -34,15 +34,14 @@ def run_pipeline(cfg: SplatCraftConfig) -> Path:
     cfg.ensure_dirs()
 
     # Stage 1: Preprocess
-    transforms_json = cfg.colmap_dir / "transforms.json"
-    if transforms_json.exists():
-        log.info("[Stage 1] COLMAP output found, skipping preprocessing")
-    else:
-        log.info("[Stage 1] Running COLMAP preprocessing...")
-        from splatcraft.stages.preprocess import run_colmap
-        t = time.time()
-        run_colmap(cfg)
-        log.info("[Stage 1] Done in %.1fs", time.time() - t)
+    # run_colmap decides for itself whether the existing workspace was built from these
+    # photos; a guard here keyed only on transforms.json existing would skip that check
+    # and reuse another scene's poses.
+    log.info("[Stage 1] Running COLMAP preprocessing...")
+    from splatcraft.stages.preprocess import run_colmap
+    t = time.time()
+    run_colmap(cfg)
+    log.info("[Stage 1] Done in %.1fs", time.time() - t)
 
     # Stage 2: Train
     log.info("[Stage 2] Training 3D Gaussians...")
@@ -60,18 +59,33 @@ def run_pipeline(cfg: SplatCraftConfig) -> Path:
         log.info("[Stage 3] Done in %.1fs", time.time() - t)
 
     # Stage 4-5: Mesh + Physics (only for mesh/both modes)
+    #
+    # These are downgradeable. By the time we get here the expensive part -- training --
+    # is done and the .ply is on disk, so a mesh failure should cost you the mesh, not
+    # the run: we still want Stage 6 to package what did succeed. Stage 5 additionally
+    # depends on Stage 4's output, so it only runs if a mesh actually came out.
     if cfg.mode in ("mesh", "both"):
+        mesh_path = None
         log.info("[Stage 4] Extracting mesh...")
         from splatcraft.stages.extract import extract_mesh
         t = time.time()
-        extract_mesh(cfg)
-        log.info("[Stage 4] Done in %.1fs", time.time() - t)
+        try:
+            mesh_path = extract_mesh(cfg)
+            log.info("[Stage 4] Done in %.1fs", time.time() - t)
+        except Exception as e:
+            log.warning("[Stage 4] Mesh extraction failed, packaging without it: %s", e)
 
-        log.info("[Stage 5] Generating physics...")
-        from splatcraft.stages.physics import generate_physics
-        t = time.time()
-        generate_physics(cfg)
-        log.info("[Stage 5] Done in %.1fs", time.time() - t)
+        if mesh_path is None:
+            log.warning("[Stage 5] Skipped (no mesh to build a collider from)")
+        else:
+            log.info("[Stage 5] Generating physics...")
+            from splatcraft.stages.physics import generate_physics
+            t = time.time()
+            try:
+                generate_physics(cfg)
+                log.info("[Stage 5] Done in %.1fs", time.time() - t)
+            except Exception as e:
+                log.warning("[Stage 5] Physics failed, packaging without a collider: %s", e)
     else:
         log.info("[Stage 4-5] Skipped (splat mode)")
 
