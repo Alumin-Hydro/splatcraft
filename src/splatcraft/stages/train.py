@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 
 from splatcraft.config import SplatCraftConfig
+from splatcraft.utils.nerfstudio import find_train_config
 from splatcraft.utils.proc import find_executable, run_streaming
 
 log = logging.getLogger(__name__)
@@ -23,16 +24,6 @@ def _find_ns(name: str) -> str:
         return find_executable(name)
     except FileNotFoundError as e:
         raise FileNotFoundError(f"{name} not found. {NERFSTUDIO_HINT}") from e
-
-
-def _find_config_yml(train_output: Path) -> Path | None:
-    """Find the config.yml ns-train wrote, newest first."""
-    configs = sorted(
-        train_output.rglob("config.yml"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return configs[0] if configs else None
 
 
 def train(cfg: SplatCraftConfig) -> Path:
@@ -51,14 +42,12 @@ def train(cfg: SplatCraftConfig) -> Path:
     if not images_dir.exists():
         raise FileNotFoundError(f"images/ not found at {images_dir}")
 
-    train_output = cfg.output_dir / "nerfstudio_output"
-
     log.info("Training splatfacto: %d iterations, SH degree %d", cfg.iterations, cfg.sh_degree)
     run_streaming(
         [
             _find_ns("ns-train"), "splatfacto",
             "--data", str(cfg.colmap_dir),
-            "--output-dir", str(train_output),
+            "--output-dir", str(cfg.nerfstudio_dir),
             "--max-num-iterations", str(cfg.iterations),
             "--pipeline.model.sh-degree", str(cfg.sh_degree),
             "--viewer.quit-on-train-completion", "True",
@@ -66,10 +55,10 @@ def train(cfg: SplatCraftConfig) -> Path:
         not_found_hint=NERFSTUDIO_HINT,
     )
 
-    config_yml = _find_config_yml(train_output)
+    config_yml = find_train_config(cfg.nerfstudio_dir)
     if config_yml is None:
         raise RuntimeError(
-            f"ns-train exited cleanly but wrote no config.yml under {train_output}. "
+            f"ns-train exited cleanly but wrote no config.yml under {cfg.nerfstudio_dir}. "
             f"Nothing to export."
         )
     log.info("Trained model config: %s", config_yml)

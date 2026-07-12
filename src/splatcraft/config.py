@@ -35,13 +35,17 @@ class SplatCraftConfig:
     # === Export ===
     export_ply: bool = True
 
-    # === Extract (mesh via Poisson reconstruction) ===
+    # === Extract (mesh via TSDF fusion of rendered depth) ===
     target_face_count: int = 30_000
-    # Gaussians fainter than this contribute noise, not surface. Applied to the
-    # sigmoid of the stored opacity logit.
-    mesh_opacity_threshold: float = 0.1
-    # Poisson octree depth. Higher = finer detail and a much bigger mesh.
-    poisson_depth: int = 9
+    # Voxels across the scene's depth. Rendered depth is noisy, and a fine grid faithfully
+    # reconstructs that noise: at 512 this scene fused to 14M triangles, and decimating
+    # that far down to the budget shatters the mesh. Aim to come out of fusion within ~10x
+    # of the target so decimation is a trim, not a demolition.
+    tsdf_resolution: int = 256
+    # A pixel the Gaussians barely cover is sky, or the fuzzy halo around a silhouette --
+    # not surface. Splatfacto reports coverage as `accumulation`; below this, the pixel
+    # carries no depth.
+    tsdf_min_accumulation: float = 0.98
 
     # === Physics (CoACD) ===
     coacd_threshold: float = 0.05
@@ -78,6 +82,12 @@ class SplatCraftConfig:
     @property
     def mesh_dir(self) -> Path:
         return self.work_dir / "mesh"
+
+    @property
+    def nerfstudio_dir(self) -> Path:
+        """ns-train's output root: checkpoints and config.yml. Stage 4 renders the model,
+        so it needs these, not just the exported .ply."""
+        return self.output_dir / "nerfstudio_output"
 
     @property
     def package_dir(self) -> Path:

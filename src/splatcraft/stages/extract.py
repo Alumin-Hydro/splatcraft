@@ -1,8 +1,20 @@
 """Stage 4: Extract — reconstruct a surface mesh from the trained Gaussians.
 
-Gaussian centers form a dense, noisy point cloud. We keep the opaque ones, estimate
-normals, run screened Poisson reconstruction, trim the low-confidence shell Poisson
-inevitably balloons around the outside, then decimate to the target budget.
+We do this by rendering, not by reading the Gaussians' positions.
+
+The obvious approach -- treat the Gaussian centres as a point cloud and run Poisson
+reconstruction on it -- does not work, and it fails quietly enough to be worth spelling
+out. A surface in 3DGS is not sampled by the centres; it is *covered by the extent* of
+flat Gaussians whose centres sit scattered on either side of it, and the representation is
+deliberately volumetric and semi-transparent so it can model view-dependent appearance.
+Poisson wants a clean, oriented sample of a closed manifold and gets none of those three
+things. On a real outdoor scene it returns a crumpled blob, and no setting of the opacity
+or density knobs rescues it -- that was measured, not assumed.
+
+So use the model as what it is: a renderer. Render depth from each training camera, fuse
+the depth maps into a TSDF volume, and march cubes over it. Points land on the visible
+surface by construction, occlusion resolves itself, and the RGB comes along for free as
+vertex colour -- which the old path threw away entirely.
 """
 
 from __future__ import annotations
@@ -13,100 +25,114 @@ from pathlib import Path
 import numpy as np
 
 from splatcraft.config import SplatCraftConfig
-from splatcraft.utils.splat_ply import read_means_and_opacity
+from splatcraft.utils.nerfstudio import TrainedModel, find_train_config
 
 log = logging.getLogger(__name__)
 
-# Poisson extrapolates a closed surface far past the actual samples; vertices in the
-# lowest-density tail are that artifact, not geometry.
-DENSITY_QUANTILE = 0.05
+# Views sampled to size the voxel grid before the real pass. Enough for a stable
+# percentile, cheap enough not to matter.
+SCALE_PROBE_VIEWS = 8
 
-# Poisson normal estimation gets expensive well before this, and the extra points add
-# no surface detail.
-MAX_POINTS = 1_500_000
-
-MIN_POINTS = 100
+# TSDF fusion leaves speckle where only one or two views saw something. Drop connected
+# components smaller than this fraction of the biggest one.
+MIN_COMPONENT_FRACTION = 0.02
 
 
 def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
-    """Extract a surface mesh from the trained Gaussians.
+    """Extract a surface mesh from the trained model.
 
     Returns the path to mesh.obj, or None if there was nothing to reconstruct.
     """
     cfg.ensure_dirs()
     import open3d as o3d
 
-    gaussians_ply = cfg.gaussians_dir / "gaussians.ply"
-    if not gaussians_ply.exists():
-        raise FileNotFoundError(f"Gaussians not found at {gaussians_ply}")
-
+    # Drop any mesh from a previous run before anything here can fail. Every exit below
+    # other than a successful write means "this run produced no mesh" -- including the
+    # exceptions, which the pipeline catches and degrades past -- and a missing file is the
+    # only way the stages after us can tell that apart from "a previous run produced one".
     mesh_path = cfg.mesh_dir / "mesh.obj"
-    # Drop any mesh from a previous run up front. Every exit below other than a
-    # successful write means "this run produced no mesh", and the only way for the
-    # stages after us to tell that apart from "a previous run produced one" is for
-    # the file to be gone.
     mesh_path.unlink(missing_ok=True)
 
-    xyz, alpha = read_means_and_opacity(gaussians_ply)
-    log.info("Loaded %d Gaussians", len(xyz))
-
-    points = xyz[alpha > cfg.mesh_opacity_threshold]
-    log.info(
-        "Kept %d Gaussians with alpha > %.3f (dropped %d)",
-        len(points), cfg.mesh_opacity_threshold, len(xyz) - len(points),
-    )
-
-    if len(points) < MIN_POINTS:
-        log.warning(
-            "Only %d Gaussians above the opacity threshold -- too sparse to "
-            "reconstruct a surface. Skipping mesh.",
-            len(points),
+    config_yml = find_train_config(cfg.nerfstudio_dir)
+    if config_yml is None:
+        raise FileNotFoundError(
+            f"No trained model under {cfg.nerfstudio_dir}. Stage 4 renders the model, so "
+            f"it needs the checkpoint, not just the exported .ply."
         )
+
+    model = TrainedModel(config_yml, cfg.tsdf_min_accumulation)
+
+    # Pass 1: how big is this scene? The world is in nerfstudio's normalised units, so the
+    # voxel size has to be derived from what the cameras actually see, not hardcoded.
+    log.info("Probing scene scale")
+    depths = [
+        view.depth[view.depth > 0]
+        for view in model.views(stride=max(1, len(model) // SCALE_PROBE_VIEWS))
+    ]
+    depths = [d[:: max(1, d.size // 20_000)] for d in depths if d.size]
+
+    if not depths:
+        log.warning("Nothing rendered above the accumulation threshold. Skipping mesh.")
         return None
 
-    if len(points) > MAX_POINTS:
-        stride = len(points) // MAX_POINTS + 1
-        points = points[::stride]
-        log.info("Subsampled to %d points for reconstruction", len(points))
-
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(points)
-
-    # Poisson needs oriented normals; unoriented ones produce an inside-out surface.
-    log.info("Estimating normals")
-    pcd.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=30))
-    pcd.orient_normals_consistent_tangent_plane(k=15)
-
-    # That leaves the normals mutually consistent but the *global* sign undetermined:
-    # it propagates outward from one seed over an MST, and a Gaussian cloud always has
-    # floaters, so the seed can land on one and hand the whole object the inward sign.
-    # Settle the one remaining bit by voting against the centroid.
-    #
-    # Do not try to detect this after the fact from the mesh's signed volume -- the
-    # floaters contribute their own closed volumes and swamp it.
-    normals = np.asarray(pcd.normals)
-    centered = points - points.mean(axis=0)
-    if np.einsum("ij,ij->i", normals, centered).sum() < 0:
-        log.info("Normals resolved inward; flipping to face outward")
-        pcd.normals = o3d.utility.Vector3dVector(-normals)
-
-    log.info("Poisson reconstruction (depth=%d)", cfg.poisson_depth)
-    mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-        pcd, depth=cfg.poisson_depth,
+    # p95 rather than the max: the tail is the far field across the road, which is seen by
+    # few views, reconstructed badly, and not what anyone is shipping to VRChat.
+    scene_depth = float(np.percentile(np.concatenate(depths), 95))
+    voxel = scene_depth / cfg.tsdf_resolution
+    depth_trunc = scene_depth
+    log.info(
+        "Scene depth (p95) %.3f -> voxel %.5f, truncation %.3f",
+        scene_depth, voxel, depth_trunc,
     )
 
-    densities = np.asarray(densities)
-    if densities.size:
-        cutoff = np.quantile(densities, DENSITY_QUANTILE)
-        before = len(mesh.triangles)
-        mesh.remove_vertices_by_mask(densities < cutoff)
+    # Pass 2: fuse.
+    volume = o3d.pipelines.integration.ScalableTSDFVolume(
+        voxel_length=voxel,
+        sdf_trunc=voxel * 5,
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+    )
+
+    fused = 0
+    for view in model.views():
+        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+            o3d.geometry.Image(np.ascontiguousarray(view.rgb)),
+            o3d.geometry.Image(np.ascontiguousarray(view.depth)),
+            depth_scale=1.0,
+            depth_trunc=depth_trunc,
+            convert_rgb_to_intensity=False,
+        )
+        k = view.intrinsics
+        intrinsic = o3d.camera.PinholeCameraIntrinsic(
+            view.width, view.height, k[0, 0], k[1, 1], k[0, 2], k[1, 2],
+        )
+        volume.integrate(rgbd, intrinsic, view.w2c)
+        fused += 1
+        if fused % 25 == 0:
+            log.info("Fused %d views", fused)
+
+    log.info("Fused %d views; extracting surface", fused)
+    mesh = volume.extract_triangle_mesh()
+
+    if len(mesh.triangles) == 0:
+        log.warning("TSDF fusion produced no geometry. Skipping mesh.")
+        return None
+
+    # Speckle: voxels only one view ever saw. Keep the components that carry the scene.
+    before = len(mesh.triangles)
+    labels, counts, _ = mesh.cluster_connected_triangles()
+    labels = np.asarray(labels)
+    counts = np.asarray(counts)
+    if counts.size:
+        keep = counts >= counts.max() * MIN_COMPONENT_FRACTION
+        mesh.remove_triangles_by_mask(~keep[labels])
+        mesh.remove_unreferenced_vertices()
         log.info(
-            "Trimmed low-density shell: %d -> %d triangles",
-            before, len(mesh.triangles),
+            "Dropped %d speckle components: %d -> %d triangles",
+            int((~keep).sum()), before, len(mesh.triangles),
         )
 
     if len(mesh.triangles) == 0:
-        log.warning("Poisson reconstruction produced no geometry. Skipping mesh.")
+        log.warning("Nothing left after removing speckle. Skipping mesh.")
         return None
 
     if len(mesh.triangles) > cfg.target_face_count:
@@ -122,11 +148,11 @@ def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
     mesh.remove_unreferenced_vertices()
     mesh.compute_vertex_normals()
 
-    if not o3d.io.write_triangle_mesh(str(mesh_path), mesh):
+    if not o3d.io.write_triangle_mesh(str(mesh_path), mesh, write_vertex_colors=True):
         raise RuntimeError(f"Failed to write mesh to {mesh_path}")
 
     log.info(
-        "Mesh saved to %s (%d vertices, %d triangles)",
+        "Mesh saved to %s (%d vertices, %d triangles, vertex colours)",
         mesh_path, len(mesh.vertices), len(mesh.triangles),
     )
     return mesh_path
