@@ -17,7 +17,7 @@ def launch(port: int = 7860, share: bool = False) -> None:
     from splatcraft.config import SplatCraftConfig
     from splatcraft.pipeline import run_pipeline
 
-    def run(input_files, mode, iterations, platform, rank, progress=gr.Progress()):
+    def run(input_files, mode, iterations, platform, progress=gr.Progress()):
         if not input_files:
             return "No files uploaded", None
 
@@ -38,7 +38,6 @@ def launch(port: int = 7860, share: bool = False) -> None:
             mode=mode,
             iterations=int(iterations),
             platform=platform,
-            rank=rank,
         )
 
         progress(0, desc=f"Building from {len(input_files)} photos...")
@@ -63,9 +62,6 @@ def launch(port: int = 7860, share: bool = False) -> None:
                     1000, 100000, value=30000, step=1000, label="Iterations",
                 )
                 platform = gr.Radio(["pc", "quest"], value="pc", label="Platform")
-                rank = gr.Radio(
-                    ["excellent", "good", "medium", "poor"], value="good", label="Quality",
-                )
                 btn = gr.Button("Build", variant="primary")
 
             with gr.Column():
@@ -74,7 +70,7 @@ def launch(port: int = 7860, share: bool = False) -> None:
 
         btn.click(
             run,
-            inputs=[files, mode, iterations, platform, rank],
+            inputs=[files, mode, iterations, platform],
             outputs=[output_text, output_path],
         )
 

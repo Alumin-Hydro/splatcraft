@@ -26,6 +26,7 @@ import numpy as np
 
 from splatcraft.config import SplatCraftConfig
 from splatcraft.utils.nerfstudio import TrainedModel, find_train_config
+from splatcraft.utils.texture import write_textured_obj
 
 log = logging.getLogger(__name__)
 
@@ -50,8 +51,11 @@ def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
     # other than a successful write means "this run produced no mesh" -- including the
     # exceptions, which the pipeline catches and degrades past -- and a missing file is the
     # only way the stages after us can tell that apart from "a previous run produced one".
+    # The material and texture travel with the .obj, so they go too: a stale albedo.png
+    # left next to a fresh mesh would texture it with the last run's colours.
     mesh_path = cfg.mesh_dir / "mesh.obj"
-    mesh_path.unlink(missing_ok=True)
+    for stale in (mesh_path, mesh_path.with_suffix(".mtl"), cfg.mesh_dir / "albedo.png"):
+        stale.unlink(missing_ok=True)
 
     config_yml = find_train_config(cfg.nerfstudio_dir)
     if config_yml is None:
@@ -148,11 +152,8 @@ def extract_mesh(cfg: SplatCraftConfig) -> Path | None:
     mesh.remove_unreferenced_vertices()
     mesh.compute_vertex_normals()
 
-    if not o3d.io.write_triangle_mesh(str(mesh_path), mesh, write_vertex_colors=True):
-        raise RuntimeError(f"Failed to write mesh to {mesh_path}")
-
-    log.info(
-        "Mesh saved to %s (%d vertices, %d triangles, vertex colours)",
-        mesh_path, len(mesh.vertices), len(mesh.triangles),
-    )
+    # Not write_triangle_mesh(write_vertex_colors=True): Unity's OBJ importer discards
+    # vertex colours, so the RGB this stage worked to keep would be thrown away at the
+    # last step. Bake it into a texture instead -- see utils.texture.
+    write_textured_obj(mesh, mesh_path, cfg.texture_resolution)
     return mesh_path

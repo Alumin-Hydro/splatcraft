@@ -19,6 +19,8 @@ dependencies = [
     "open3d>=0.18",         # Poisson surface reconstruction, decimation
     "coacd>=1.0",           # convex decomposition for the collider
     "opencv-python>=4.8",   # video -> frames; there is no ffmpeg on the target machines
+    "xatlas>=0.0.9",        # UV unwrap, so the mesh's colour survives Unity's OBJ importer
+    "pillow>=10.0",         # writes the baked albedo.png
 ]
 
 [project.optional-dependencies]

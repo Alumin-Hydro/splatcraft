@@ -46,6 +46,10 @@ class SplatCraftConfig:
     # not surface. Splatfacto reports coverage as `accumulation`; below this, the pixel
     # carries no depth.
     tsdf_min_accumulation: float = 0.98
+    # Colour is baked from one sample per vertex, so past a point more texels only
+    # interpolate the same data more finely. 1024 already gives ~35 texels per triangle
+    # at the default face count; going higher grows the upload for no detail.
+    texture_resolution: int = 1024
 
     # === Physics (CoACD) ===
     coacd_threshold: float = 0.05
@@ -55,8 +59,11 @@ class SplatCraftConfig:
     coacd_timeout_s: int = 300
 
     # === Package ===
+    # There is deliberately no `rank` here. VRChat's performance ranks are an *avatar*
+    # system; this pipeline builds a world, which VRChat does not rank. The knob drove
+    # nothing geometric and existed only to stamp a reassuring, meaningless label into
+    # metadata.json. See utils/vrchat.py.
     platform: Literal["pc", "quest"] = "pc"
-    rank: Literal["excellent", "good", "medium", "poor"] = "good"
 
     # === Runtime ===
     device: str = "cuda"

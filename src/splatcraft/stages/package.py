@@ -9,14 +9,13 @@ from pathlib import Path
 
 from splatcraft.config import SplatCraftConfig
 from splatcraft.utils.splat_ply import count_gaussians
-from splatcraft.utils.vrchat import (
-    PerformanceRank,
-    Platform,
-    ValidationResult,
-    validate_for_vrchat,
-)
+from splatcraft.utils.vrchat import Platform, WorldAssetReport, report_world_asset
 
 log = logging.getLogger(__name__)
+
+# The mesh's material and texture are referenced from mesh.obj by relative name, so they
+# only work if all three travel together.
+MESH_FILES = ("mesh.obj", "mesh.mtl", "albedo.png")
 
 
 def package_vrchat(cfg: SplatCraftConfig) -> Path:
@@ -25,7 +24,7 @@ def package_vrchat(cfg: SplatCraftConfig) -> Path:
     Structure:
       vrchat_package/
         gaussians.ply          (for VRChatGaussianSplatting)
-        mesh.obj               (mesh/both mode)
+        mesh.obj + mesh.mtl + albedo.png   (mesh/both mode)
         collision.obj          (if physics generated)
         metadata.json
         README.md
@@ -50,11 +49,13 @@ def package_vrchat(cfg: SplatCraftConfig) -> Path:
 
     # Only ship the mesh if this run was actually asked for one -- a stale mesh.obj
     # from a previous `both` run must not leak into a `splat` package.
-    mesh_src = cfg.mesh_dir / "mesh.obj"
-    has_mesh = wants_mesh and mesh_src.exists()
+    has_mesh = wants_mesh and (cfg.mesh_dir / "mesh.obj").exists()
     if has_mesh:
-        shutil.copy2(mesh_src, pkg_dir / "mesh.obj")
-        log.info("Copied mesh.obj to package")
+        for name in MESH_FILES:
+            src = cfg.mesh_dir / name
+            if src.exists():
+                shutil.copy2(src, pkg_dir / name)
+        log.info("Copied mesh.obj (+ material and texture) to package")
 
     collision_src = cfg.mesh_dir / "collision.obj"
     has_physics = wants_mesh and collision_src.exists()
@@ -62,170 +63,202 @@ def package_vrchat(cfg: SplatCraftConfig) -> Path:
         shutil.copy2(collision_src, pkg_dir / "collision.obj")
         log.info("Copied collision.obj to package")
 
-    validation = _validate_mesh(pkg_dir / "mesh.obj", cfg) if has_mesh else None
+    gaussians = count_gaussians(pkg_dir / "gaussians.ply") if has_splat else 0
+    geometry = _measure_mesh(pkg_dir / "mesh.obj") if has_mesh else None
+    report = report_world_asset(
+        triangles=geometry["triangles"] if geometry else 0,
+        gaussians=gaussians,
+        file_bytes={
+            p.name: p.stat().st_size for p in sorted(pkg_dir.iterdir()) if p.is_file()
+        },
+        platform=Platform(cfg.platform),
+    )
+    for warning in report.warnings:
+        log.warning("VRChat: %s", warning)
+    log.info(
+        "World asset: %d triangles, %d Gaussians, %.1fMB on disk",
+        report.triangles, report.gaussians, report.total_mb,
+    )
 
     metadata = {
         "name": "SplatCraft Export",
         "version": "0.1.0",
         "mode": cfg.mode,
         "platform": cfg.platform,
-        "rank": cfg.rank,
-        "num_gaussians": count_gaussians(pkg_dir / "gaussians.ply") if has_splat else 0,
         "has_mesh": has_mesh,
         "has_physics": has_physics,
+        "world": {
+            "triangles": report.triangles,
+            "gaussians": report.gaussians,
+            "files": report.file_bytes,
+            "total_mb": round(report.total_mb, 1),
+            "warnings": report.warnings,
+            # Said plainly, because the old metadata's confident "passes": true was a
+            # number this code was in no position to produce.
+            "download_size": "not knowable here -- read it off the VRChat SDK build panel",
+        },
     }
-    if validation is not None:
-        metadata["vrchat"] = {
-            "triangles": validation.triangles,
-            "actual_rank": validation.rank.value,
-            "passes": validation.passes,
-            "issues": validation.issues,
-        }
-    (pkg_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    if geometry:
+        metadata["transform"] = geometry["transform"]
 
-    _write_readme(pkg_dir, cfg, metadata, validation)
-    _write_unity_setup(pkg_dir, cfg)
+    (pkg_dir / "metadata.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
+    _write_readme(pkg_dir, cfg, metadata, report)
+    _write_unity_setup(pkg_dir, cfg, geometry)
 
     log.info("VRChat package created at %s", pkg_dir)
     return pkg_dir
 
 
-def _validate_mesh(mesh_path: Path, cfg: SplatCraftConfig) -> ValidationResult | None:
-    """Check the packaged mesh against VRChat's performance limits."""
+def _measure_mesh(mesh_path: Path) -> dict | None:
+    """Triangle count and the bounds a human needs to place this thing in Unity."""
     import trimesh
 
     try:
         mesh = trimesh.load(str(mesh_path), force="mesh")
     except Exception as e:
-        log.warning("Could not measure mesh for VRChat validation: %s", e)
+        log.warning("Could not measure the mesh: %s", e)
         return None
 
-    result = validate_for_vrchat(
-        triangles=len(mesh.faces),
-        materials=1,
-        bones=0,
-        platform=Platform(cfg.platform),
-        target_rank=PerformanceRank(cfg.rank),
-    )
-
-    if result.passes:
-        log.info(
-            "VRChat check: %d triangles, rank %s (target %s/%s) OK",
-            result.triangles, result.rank.value, cfg.platform, cfg.rank,
-        )
-    else:
-        for issue in result.issues:
-            log.warning("VRChat check: %s", issue)
-        log.warning("Mesh ranks as %s, below the %s target", result.rank.value, cfg.rank)
-
-    return result
+    low, high = mesh.bounds
+    return {
+        "triangles": len(mesh.faces),
+        "transform": {
+            # nerfstudio's world, which ns-export stamps into the .ply header as
+            # "Vertical Axis: z". Unity is Y-up and left-handed, so *something* has to
+            # convert -- see unity_setup.md.
+            "up_axis": "z",
+            "bbox_min": [round(v, 4) for v in low.tolist()],
+            "bbox_max": [round(v, 4) for v in high.tolist()],
+            "extent": [round(v, 4) for v in (high - low).tolist()],
+            # COLMAP reconstructs only up to an arbitrary similarity, and nerfstudio
+            # rescales on top of that. These units are not metres and there is nothing in
+            # the capture that says what they are.
+            "units": "arbitrary (not metres) -- scale by eye against a 1.6m avatar",
+        },
+    }
 
 
 def _write_readme(
-    pkg_dir: Path,
-    cfg: SplatCraftConfig,
-    metadata: dict,
-    validation: ValidationResult | None,
+    pkg_dir: Path, cfg: SplatCraftConfig, metadata: dict, report: WorldAssetReport
 ) -> None:
-    lines = [
-        "# SplatCraft VRChat Package",
-        "",
-        "## Contents",
-    ]
-    if metadata["num_gaussians"]:
+    lines = ["# SplatCraft VRChat Package", "", "## Contents"]
+    if report.gaussians:
         lines.append(
             f"- `gaussians.ply` - 3D Gaussian Splatting data "
-            f"({metadata['num_gaussians']:,} Gaussians)"
+            f"({report.gaussians:,} Gaussians)"
         )
     if metadata["has_mesh"]:
-        lines.append("- `mesh.obj` - Extracted surface mesh")
+        lines += [
+            "- `mesh.obj` - surface mesh",
+            "- `mesh.mtl` + `albedo.png` - its material and baked colour "
+            "(**all three must stay together**)",
+        ]
     if metadata["has_physics"]:
-        lines.append("- `collision.obj` - Convex collision body")
-    lines.append("- `unity_setup.md` - Unity import steps")
+        lines.append("- `collision.obj` - convex hulls, one `o hull_N` group each")
+    lines.append("- `unity_setup.md` - how to get this into Unity")
 
     lines += [
         "",
-        "## VRChat Setup (Splat)",
+        "## Numbers",
         "",
-        "1. Install [VRChatGaussianSplatting]"
-        "(https://github.com/MichaelMoroz/VRChatGaussianSplatting)",
-        "2. Create a GameObject with the GaussianSplatRenderer component",
-        "3. Assign `gaussians.ply` as the splat asset",
-        "4. Position and scale as needed",
+        f"- Mode: {cfg.mode}, platform: {cfg.platform}",
+        f"- Triangles: {report.triangles:,}",
+        f"- Gaussians: {report.gaussians:,}",
+        f"- On disk: {report.total_mb:.1f}MB",
+        "",
+        "There is no VRChat performance *rank* for a world -- that system is for avatars, "
+        "and an earlier version of this file wrongly quoted it. The number that decides "
+        "whether this uploads is the download size in the **VRChat SDK build panel**, "
+        "which only Unity can tell you.",
     ]
 
-    if metadata["has_mesh"]:
-        lines += [
-            "",
-            "## VRChat Setup (Mesh)",
-            "",
-            "1. Import `mesh.obj` into Unity",
-            "2. Set up materials and textures",
-        ]
-        if metadata["has_physics"]:
-            lines.append("3. Add a MeshCollider and assign `collision.obj`")
-        lines.append("4. Upload via the VRChat SDK")
+    if report.warnings:
+        lines += ["", "## Warnings", ""]
+        lines += [f"- {w}" for w in report.warnings]
 
-    lines += [
-        "",
-        "## Settings",
-        f"- Mode: {cfg.mode}",
-        f"- Platform: {cfg.platform}",
-        f"- Quality target: {cfg.rank}",
-    ]
-
-    if validation is not None:
-        status = "PASS" if validation.passes else "OVER BUDGET"
-        lines += [
-            "",
-            "## Performance",
-            f"- Triangles: {validation.triangles:,}",
-            f"- VRChat rank: **{validation.rank.value}** ({status})",
-        ]
-        for issue in validation.issues:
-            lines.append(f"- {issue}")
-
-    (pkg_dir / "README.md").write_text("\n".join(lines) + "\n")
+    (pkg_dir / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_unity_setup(pkg_dir: Path, cfg: SplatCraftConfig) -> None:
+def _write_unity_setup(
+    pkg_dir: Path, cfg: SplatCraftConfig, geometry: dict | None
+) -> None:
     lines = [
         "# Unity Setup Guide",
         "",
-        "## Gaussian Splatting",
+        "Unity **2022.3.22f1** (the version VRChat requires) with the VRChat Worlds SDK.",
         "",
-        "```",
-        "1. Open Unity 2022.3+ with the VRChat SDK3",
-        "2. Import the VRChatGaussianSplatting package",
-        "3. Create an empty GameObject",
-        "4. Add Component -> GaussianSplatRenderer",
-        '5. Set "File" to gaussians.ply',
-        "6. Adjust scale/position in the scene",
-        "7. Upload via the VRChat SDK",
-        "```",
+        "## Gaussian splat",
+        "",
+        "Install [VRChatGaussianSplatting](https://github.com/MichaelMoroz/VRChatGaussianSplatting)",
+        "-- grab the `.unitypackage` from its Releases page and "
+        "`Assets -> Import Package -> Custom Package`.",
+        "",
+        "Then, and this is *not* a component you add by hand:",
+        "",
+        "1. Menu: `Gaussian Splatting -> Import PLY Splats...`",
+        "2. Add `gaussians.ply`, pick an output folder",
+        "3. Options worth knowing:",
+        "   - **sRGB colour correction** - costs two extra grab passes and needs an HDR",
+        "     camera target, but without it the colours are wrong",
+        "   - **SH band** - memory scales with this. Lower it first if the splat is heavy.",
+        "   - **Multi-pass rendering** - splits a large splat into chunks; this is the",
+        "     lever for VR framerate",
+        "4. Import, then drag the generated **prefab** into the scene. The renderer and its",
+        "   control UI are created for you.",
+        "",
+        "## Mesh",
+        "",
+        "1. Drop `mesh.obj`, `mesh.mtl` and `albedo.png` into `Assets/` **together** -- the",
+        "   .obj references the other two by name, and Unity wires up the material on import.",
+        "2. Drag the mesh into the scene.",
     ]
 
     if cfg.mode in ("mesh", "both"):
         lines += [
             "",
-            "## Mesh",
+            "## Collider -- use the mesh, not collision.obj",
             "",
-            "```",
-            "1. Import mesh.obj into Unity (Assets -> Import New Asset)",
-            "2. Drag it into the scene",
-            "3. Add a MeshCollider component",
-            "4. Assign collision.obj as the collider mesh (if present)",
-            "5. Assign a material/shader",
-            "6. Upload via the VRChat SDK",
-            "```",
+            "For a static world, put a **MeshCollider on `mesh.obj`** and leave Convex",
+            "unticked. VRChat allows non-convex MeshColliders on world geometry, and that",
+            "gives you a collider that matches what you see, exactly.",
+            "",
+            "`collision.obj` carries CoACD's convex decomposition as 32-ish `o hull_N`",
+            "groups, and it is currently of no use to you: **Unity merges `o` groups on",
+            "import** (it splits on material, not on object), so you get one concave lump",
+            "rather than one collider per hull -- measured in 2022.3.22f1, not assumed. The",
+            "decomposition only earns its keep on things that move or get picked up, and",
+            "getting it into Unity would mean one .obj per hull, or an .fbx/.glb.",
         ]
 
     lines += [
         "",
-        "## Notes",
-        f"- Platform: {cfg.platform}",
-        f"- Quality target: {cfg.rank}",
-        "- Test in a private world before publishing",
+        "## Orientation and scale -- read this before you wonder why it looks wrong",
+        "",
+        "The splat and the mesh both come out of nerfstudio's world, which is **Z-up**.",
+        "Unity is Y-up and left-handed, and its OBJ importer does **not** convert: the mesh",
+        "lands on its back (measured in 2022.3.22f1). Rotate it upright -- X = -90 -- or",
+        "bake the rotation in before import.",
+        "",
+        "Do **not** assume the splat lands the same way. It comes in through a completely",
+        "different importer, which does its own axis handling. **Align the mesh to the",
+        "splat**, whichever way the splat ends up facing -- if they disagree, your collider",
+        "does not match what the player sees.",
+        "",
+        "The units are not metres. COLMAP reconstructs only up to an arbitrary scale and",
+        "nerfstudio rescales again on top, so nothing in the capture pins it down. Scale by",
+        "eye against an avatar (~1.6m).",
     ]
 
-    (pkg_dir / "unity_setup.md").write_text("\n".join(lines) + "\n")
+    if geometry:
+        extent = geometry["transform"]["extent"]
+        lines += [
+            "",
+            f"For reference, the mesh spans `{extent[0]} x {extent[1]} x {extent[2]}` "
+            "units in its own frame.",
+        ]
+
+    lines += ["", "Test in a private world before publishing."]
+
+    (pkg_dir / "unity_setup.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -8,6 +8,22 @@ low-density shell in Stage 4 leaves an open surface, so CoACD falls back to an i
 voxel remesh and can grind for many minutes -- and no combination of threshold,
 resolution or max_convex_hull meaningfully changes that (measured). So we cap it from the
 outside and degrade to a convex hull rather than let it stall a build.
+
+**This stage currently buys the world nothing, and that is measured, not suspected.**
+On 2026-07-13 we imported its output into Unity 2022.3.22f1 for the first time. The .obj
+carries 32 `o hull_N` groups, and Unity collapsed every one of them into a single mesh:
+its OBJ importer splits on *material*, not on object group -- exactly as trimesh does.
+So the decomposition cannot reach Unity through this file format at all, and the minutes
+CoACD spends are spent for nothing.
+
+Three ways out, none of them chosen yet:
+  - Write each hull to its own collision_NN.obj. Unity imports each as a separate asset,
+    and each takes a MeshCollider with Convex ticked. Clunky but it works today.
+  - Export .fbx or .glb instead, which preserve a hierarchy.
+  - Drop the stage. VRChat allows *non-convex* MeshColliders on world geometry, so for a
+    static world a MeshCollider straight on mesh.obj is simpler and exact, and convex
+    decomposition is only worth its cost for things that move or get picked up.
+The third is very likely the right answer for the world this pipeline builds.
 """
 
 from __future__ import annotations
@@ -42,8 +58,22 @@ def _coacd_worker(mesh_path: str, out_path: str, threshold: float, max_hulls: in
         raise RuntimeError("CoACD returned no hulls")
 
     # CoACD hands back raw (vertices, faces) arrays, not meshes.
-    hulls = [trimesh.Trimesh(vertices=v, faces=f) for v, f in parts]
-    trimesh.util.concatenate(hulls).export(out_path)
+    #
+    # Export them as a Scene, one named node per hull, so the .obj at least *carries* the
+    # decomposition as `o hull_N` groups rather than melting it into one lump the way
+    # trimesh.util.concatenate used to. Be clear about what this does and does not buy:
+    # Unity throws the groups away on import (see the module docstring), so this does not
+    # give you per-hull colliders today. It keeps the information in the file for whichever
+    # of the three ways out we take.
+    scene = trimesh.Scene()
+    for i, (v, f) in enumerate(parts):
+        scene.add_geometry(
+            trimesh.Trimesh(vertices=v, faces=f),
+            node_name=f"hull_{i}",
+            geom_name=f"hull_{i}",
+        )
+    out = Path(out_path)
+    out.write_text(scene.export(file_type="obj"), encoding="utf-8")
 
 
 def generate_physics(cfg: SplatCraftConfig) -> Path | None:
@@ -122,5 +152,19 @@ def _convex_hull_fallback(mesh_path: Path, collision_path: Path) -> Path | None:
 def _log_result(what: str, path: Path) -> None:
     import trimesh
 
-    mesh = trimesh.load(str(path), force="mesh")
-    log.info("%s saved to %s (%d triangles)", what, path, len(mesh.faces))
+    # Count the groups in the file itself. trimesh cannot tell us -- its OBJ loader splits
+    # on material, not on `o`, so it merges the hulls straight back into the single lump
+    # they were written out to avoid, whatever flags you pass it. Unity does the same, which
+    # is why the warning below is a warning and not a set of instructions.
+    hulls = sum(1 for line in path.read_text().splitlines() if line.startswith("o "))
+    triangles = len(trimesh.load(str(path), force="mesh").faces)
+
+    if hulls > 1:
+        log.warning(
+            "%s saved to %s (%d hulls, %d triangles), but Unity merges `o` groups on "
+            "import -- you will get one concave collider, not %d convex ones. For a static "
+            "world, put a MeshCollider on mesh.obj instead and skip this stage.",
+            what, path, hulls, triangles, hulls,
+        )
+    else:
+        log.info("%s saved to %s (%d triangles)", what, path, triangles)

@@ -11,12 +11,7 @@ from splatcraft.utils.splat_ply import (
     read_means_and_opacity,
     validate_gaussian_ply,
 )
-from splatcraft.utils.vrchat import (
-    PerformanceRank,
-    Platform,
-    get_target_triangles,
-    validate_for_vrchat,
-)
+from splatcraft.utils.vrchat import Platform, report_world_asset
 
 
 class TestConfig:
@@ -38,46 +33,60 @@ class TestConfig:
                   cfg.mesh_dir, cfg.package_dir):
             assert d.is_dir()
 
-    def test_platform_and_rank_map_onto_the_vrchat_enums(self):
-        """The CLI passes Literal strings; the validator takes enums."""
-        cfg = SplatCraftConfig(input_dir=Path("photos"), platform="quest", rank="excellent")
+    def test_platform_maps_onto_the_vrchat_enum(self):
+        """The CLI passes a Literal string; the reporter takes an enum."""
+        cfg = SplatCraftConfig(input_dir=Path("photos"), platform="quest")
         assert Platform(cfg.platform) is Platform.QUEST
-        assert PerformanceRank(cfg.rank) is PerformanceRank.EXCELLENT
 
 
-class TestVRChatValidation:
-    def test_excellent_pc(self):
-        result = validate_for_vrchat(
-            triangles=30_000, materials=4, bones=75,
-            platform=Platform.PC, target_rank=PerformanceRank.EXCELLENT,
+class TestWorldAssetReport:
+    """The report replaced an avatar-rank check that was scoring the wrong thing against
+    the wrong table. These tests pin down the two properties that matter: it counts the
+    splat, and it never invents a verdict."""
+
+    def test_a_modest_pc_asset_draws_no_warnings(self):
+        report = report_world_asset(
+            triangles=30_000, gaussians=400_000,
+            file_bytes={"gaussians.ply": 90 * 1_048_576, "mesh.obj": 2_000_000},
+            platform=Platform.PC,
         )
-        assert result.passes
-        assert result.rank == PerformanceRank.EXCELLENT
+        assert report.warnings == []
+        assert report.triangles == 30_000
+        assert report.gaussians == 400_000
 
-    def test_exceeds_excellent(self):
-        result = validate_for_vrchat(
-            triangles=50_000, materials=4, bones=75,
-            platform=Platform.PC, target_rank=PerformanceRank.EXCELLENT,
+    def test_the_splat_is_counted_not_just_the_mesh(self):
+        """The old check called a 30k mesh 'excellent' while ignoring the half-million
+        Gaussians travelling next to it. This is the regression test for that."""
+        report = report_world_asset(
+            triangles=30_000, gaussians=5_000_000,
+            file_bytes={"gaussians.ply": 100 * 1_048_576},
+            platform=Platform.PC,
         )
-        assert not result.passes
-        assert result.issues
+        assert any("Gaussians" in w for w in report.warnings)
 
-    def test_quest_limits(self):
-        result = validate_for_vrchat(
-            triangles=8_000, materials=3, bones=75,
-            platform=Platform.QUEST, target_rank=PerformanceRank.GOOD,
+    def test_a_ply_over_the_download_cap_is_called_a_wall(self):
+        report = report_world_asset(
+            triangles=1_000, gaussians=500_000,
+            file_bytes={"gaussians.ply": 130 * 1_048_576},
+            platform=Platform.QUEST,
         )
-        assert result.passes
+        assert any("cannot be uploaded" in w for w in report.warnings)
 
     def test_quest_is_stricter_than_pc(self):
-        """70k triangles is fine on PC and hopeless on Quest."""
-        args = dict(triangles=70_000, materials=1, bones=0, target_rank=PerformanceRank.GOOD)
-        assert validate_for_vrchat(platform=Platform.PC, **args).passes
-        assert not validate_for_vrchat(platform=Platform.QUEST, **args).passes
+        args = dict(
+            triangles=50_000, gaussians=500_000,
+            file_bytes={"gaussians.ply": 120 * 1_048_576},
+        )
+        assert report_world_asset(platform=Platform.PC, **args).warnings == []
+        assert report_world_asset(platform=Platform.QUEST, **args).warnings
 
-    def test_target_triangles(self):
-        assert get_target_triangles(Platform.PC, PerformanceRank.GOOD) == 70_000
-        assert get_target_triangles(Platform.QUEST, PerformanceRank.EXCELLENT) == 7_500
+    def test_total_size_sums_the_files(self):
+        report = report_world_asset(
+            triangles=0, gaussians=0,
+            file_bytes={"a": 1_048_576, "b": 3 * 1_048_576},
+            platform=Platform.PC,
+        )
+        assert report.total_mb == pytest.approx(4.0)
 
 
 def _write_ply(path: Path, header_props: list[str], rows: list[tuple]) -> Path:

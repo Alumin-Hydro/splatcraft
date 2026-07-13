@@ -47,7 +47,13 @@ def build(
         help="Frames to pull from a video input (ignored for photo directories)",
     ),
     platform: Literal["pc", "quest"] = typer.Option("pc", "-p", "--platform"),
-    rank: Literal["excellent", "good", "medium", "poor"] = typer.Option("good", "-r", "--rank"),
+    sh_degree: int = typer.Option(
+        3, "--sh-degree", min=0, max=3,
+        help="Spherical harmonics degree. This is the .ply's size dial: a Gaussian costs "
+             "17 floats plus 45/24/9/0 for degree 3/2/1/0, so degree 2 is ~2/3 the file "
+             "and degree 0 is ~1/4 of it. Lower degrees lose view-dependent shading "
+             "(gloss, specular) -- which a VRChat world may well not miss.",
+    ),
     verbose: bool = typer.Option(False, "-v", "--verbose"),
 ) -> None:
     """Build a VRChat asset from photos or a video."""
@@ -67,7 +73,7 @@ def build(
         iterations=iterations,
         video_frames=frames,
         platform=platform,
-        rank=rank,
+        sh_degree=sh_degree,
         verbose=verbose,
     )
 
@@ -124,6 +130,9 @@ def check() -> None:
         # video inputs. Nothing else pulls either one in, and a build that is missing them
         # fails deep inside a stage rather than here.
         ("scipy", True), ("cv2", True),
+        # xatlas and PIL bake the mesh's colour into a texture. Without them Stage 4
+        # still writes a mesh, but Unity imports it grey.
+        ("xatlas", True), ("PIL", True),
         ("open3d", True), ("plyfile", True), ("coacd", False), ("gradio", False),
     ]:
         try:
